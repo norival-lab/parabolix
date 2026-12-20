@@ -176,7 +176,7 @@ class SettingsStore:
         if not cfg_path.exists():
             return ""
         try:
-            raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+            raw = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
             if isinstance(raw, dict):
                 return str(raw.get("github_repo", "")).strip()
         except Exception:

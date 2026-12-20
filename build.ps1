@@ -36,7 +36,8 @@ Copy-Item -Path "data\mobiles.json" -Destination "$distData\mobiles.json" -Force
 
 if ($GithubRepo.Trim() -ne "") {
     $cfg = @{ github_repo = $GithubRepo.Trim() } | ConvertTo-Json
-    Set-Content -Path "$distData\update_config.json" -Value $cfg -Encoding UTF8
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText((Join-Path (Resolve-Path $distData) "update_config.json"), $cfg, $utf8NoBom)
     Write-Host "Configurado auto-update para: $($GithubRepo.Trim())"
 }
 
