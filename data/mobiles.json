@@ -1,0 +1,25 @@
+{
+  "active_profile": "Clássico",
+  "profiles": {
+    "Clássico": [
+      { "name": "Aduka", "mobile_class": "Mecânico", "gravity": 63.99, "wind_factor": 0.675, "wind_against_mult": 1.0, "wind_with_mult": 1.0 },
+      { "name": "Armor", "mobile_class": "Mecânico", "gravity": 72.69, "wind_factor": 0.75, "wind_against_mult": 1.0, "wind_with_mult": 1.0 },
+      { "name": "Bigfoot", "mobile_class": "Mecânico", "gravity": 87.1, "wind_factor": 0.876, "wind_against_mult": 1.0, "wind_with_mult": 1.0 },
+      { "name": "Kalsiddon", "mobile_class": "Mecânico", "gravity": 65.12, "wind_factor": 0.661, "wind_against_mult": 1.0, "wind_with_mult": 1.0 },
+      { "name": "Knight", "mobile_class": "Mecânico", "gravity": 66.83, "wind_factor": 0.67, "wind_against_mult": 1.0, "wind_with_mult": 1.0 },
+      { "name": "Nakmachine", "mobile_class": "Mecânico", "gravity": 91.75, "wind_factor": 0.932, "wind_against_mult": 1.0, "wind_with_mult": 1.0 },
+      { "name": "Raonlauncher", "mobile_class": "Mecânico", "gravity": 79.42, "wind_factor": 0.805, "wind_against_mult": 1.0, "wind_with_mult": 1.0 },
+      { "name": "Boomer", "mobile_class": "Biônico", "gravity": 61.77, "wind_factor": 1.28, "wind_against_mult": 1.0, "wind_with_mult": 1.0 },
+      { "name": "Dragon", "mobile_class": "Biônico", "gravity": 52.24, "wind_factor": 0.584, "wind_against_mult": 1.0, "wind_with_mult": 1.0 },
+      { "name": "Grub", "mobile_class": "Biônico", "gravity": 61.22, "wind_factor": 0.614, "wind_against_mult": 1.0, "wind_with_mult": 1.0 },
+      { "name": "Ice", "mobile_class": "Biônico", "gravity": 61.22, "wind_factor": 0.614, "wind_against_mult": 1.0, "wind_with_mult": 1.0 },
+      { "name": "J.Frog", "mobile_class": "Biônico", "gravity": 51.73, "wind_factor": 0.547, "wind_against_mult": 1.0, "wind_with_mult": 1.0 },
+      { "name": "Trico", "mobile_class": "Biônico", "gravity": 83.22, "wind_factor": 0.857, "wind_against_mult": 1.0, "wind_with_mult": 1.0 },
+      { "name": "Turtle", "mobile_class": "Biônico", "gravity": 72.69, "wind_factor": 0.75, "wind_against_mult": 1.0, "wind_with_mult": 1.0 },
+      { "name": "A.sate", "mobile_class": "Escudo", "gravity": 75.71, "wind_factor": 0.786, "wind_against_mult": 1.0, "wind_with_mult": 1.0 },
+      { "name": "JD", "mobile_class": "Escudo", "gravity": 61.22, "wind_factor": 0.614, "wind_against_mult": 1.0, "wind_with_mult": 1.0 },
+      { "name": "Lightening", "mobile_class": "Escudo", "gravity": 63.99, "wind_factor": 0.722, "wind_against_mult": 1.0, "wind_with_mult": 1.0 },
+      { "name": "Mage", "mobile_class": "Escudo", "gravity": 69.73, "wind_factor": 0.774, "wind_against_mult": 1.0, "wind_with_mult": 1.0 }
+    ]
+  }
+}

@@ -1,0 +1,971 @@
+"""Main Top HUD Strip overlay window for Parabolix."""
+
+from __future__ import annotations
+
+import os
+import sys
+from typing import Optional
+
+from PySide6.QtCore import QPoint, Qt, QTimer, QUrl
+from PySide6.QtGui import QAction, QColor, QDesktopServices, QIcon, QPainter, QPen, QPixmap
+from PySide6.QtWidgets import (
+    QApplication,
+    QComboBox,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QMenu,
+    QPushButton,
+    QSystemTrayIcon,
+    QVBoxLayout,
+    QWidget,
+)
+
+from parabolix import __version__
+from parabolix.physics import (
+    MAX_ANGLE,
+    MAX_WIND,
+    MIN_ANGLE,
+    MIN_WIND,
+    MobileParams,
+    PARTS_PER_SCREEN,
+    breakdown_power,
+    calc_power,
+    format_power,
+    is_boomer_headwind,
+    wind_direction_label,
+)
+from parabolix.storage import CLASS_ORDER, MobilesStore, SettingsStore, get_base_dir
+from parabolix.ui.compass import WindCompassWidget
+from parabolix.ui.popovers import AnglesPopover, CalibrationPopover, MatrixPopover
+from parabolix.ui.power_meter import PowerMeterWidget
+from parabolix.ui.styles import APP_STYLESHEET
+from parabolix.updater import (
+    ReleaseInfo,
+    UpdateCheckWorker,
+    UpdateDownloadWorker,
+    is_valid_repo_slug,
+)
+from parabolix.win_overlay import set_click_through
+
+
+def _clamp(v: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, v))
+
+
+def _create_tray_icon() -> QIcon:
+    pix = QPixmap(32, 32)
+    pix.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setBrush(QColor(12, 18, 28, 240))
+    p.setPen(QPen(QColor(56, 189, 248), 2.5))
+    p.drawEllipse(2, 2, 28, 28)
+    # Stylized parabolic arc
+    p.setPen(QPen(QColor(110, 231, 183), 2.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+    p.drawArc(6, 9, 20, 22, 15 * 16, 150 * 16)
+    p.setBrush(QColor(250, 204, 21))
+    p.setPen(Qt.PenStyle.NoPen)
+    p.drawEllipse(14, 10, 4, 4)
+    p.end()
+    return QIcon(pix)
+
+
+class _DragGrip(QLabel):
+    """Drag handle for moving the frameless HUD bar (double-click recenters)."""
+
+    def __init__(self, target_window: "HudBarWindow", parent: QWidget | None = None) -> None:
+        super().__init__("⋮⋮", parent)
+        self._target = target_window
+        self._drag_offset: Optional[QPoint] = None
+        self.setCursor(Qt.CursorShape.OpenHandCursor)
+        self.setFixedWidth(18)
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setStyleSheet("color: #94a3b8; font-size: 13px; font-weight: 700;")
+        self.setToolTip("Arraste para mover · Duplo-clique para centralizar no topo")
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_offset = event.globalPosition().toPoint() - self._target.frameGeometry().topLeft()
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._drag_offset is not None:
+            self._target.move(event.globalPosition().toPoint() - self._drag_offset)
+            self._target.reposition_active_popover()
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if self._drag_offset is not None:
+            self._drag_offset = None
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
+            self._target.persist_position()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._target.recenter_top()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+
+class _WheelStepper(QFrame):
+    """Compact stepper box responding to mouse wheel (±step, Shift ±fast_step)."""
+
+    def __init__(self, on_step, step: float, fast_step: float, tooltip: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("stepperBox")
+        self._on_step = on_step
+        self._step = step
+        self._fast_step = fast_step
+        self.setToolTip(tooltip)
+
+    def wheelEvent(self, event) -> None:
+        dy = event.angleDelta().y()
+        if dy == 0:
+            return
+        mag = self._fast_step if (event.modifiers() & Qt.KeyboardModifier.ShiftModifier) else self._step
+        self._on_step(mag if dy > 0 else -mag)
+        event.accept()
+
+
+class HudBarWindow(QWidget):
+    """Compact top HUD overlay strip with on-demand Angles/Matrix/Calibration popovers."""
+
+    def __init__(
+        self,
+        mobiles_store: MobilesStore,
+        settings_store: SettingsStore,
+        enable_tray: bool = True,
+        hotkey_status: Optional[dict[str, bool]] = None,
+    ) -> None:
+        super().__init__()
+        self.mobiles_store = mobiles_store
+        self.settings_store = settings_store
+        self.hotkey_status = hotkey_status or {"F8": False, "F9": False}
+
+        # State
+        self.mobile_name: str = str(self.settings_store.get("mobile", "Armor"))
+        self.direction: int = 1 if int(self.settings_store.get("direction", 1)) >= 0 else -1
+        self.distance: float = float(_clamp(float(self.settings_store.get("distance", 8.0)), 1.0, 16.0))
+        self.angle: int = int(_clamp(int(self.settings_store.get("angle", 40)), MIN_ANGLE, MAX_ANGLE))
+        self.wind_strength: int = int(_clamp(int(self.settings_store.get("wind_strength", 1)), MIN_WIND, MAX_WIND))
+        self.wind_deg: int = int(self.settings_store.get("wind_deg", 180)) % 360
+        self.active_opacity: float = float(_clamp(float(self.settings_store.get("opacity", 0.94)), 0.40, 1.00))
+        self.idle_opacity: float = float(_clamp(float(self.settings_store.get("idle_opacity", 0.55)), 0.30, 0.95))
+        self.auto_opacity: bool = bool(self.settings_store.get("auto_opacity", True))
+        self.collapsed: bool = bool(self.settings_store.get("collapsed", False))
+        self.include_30: bool = bool(self.settings_store.get("include_30_in_matrix", False))
+        self.github_repo: str = str(self.settings_store.get("github_repo", "")).strip()
+        self.check_updates_on_start: bool = bool(self.settings_store.get("check_updates_on_start", True))
+        self._available_release: Optional[ReleaseInfo] = None
+        self._check_worker: Optional[UpdateCheckWorker] = None
+        self._download_worker: Optional[UpdateDownloadWorker] = None
+        self.click_through: bool = False
+        self._hovered: bool = False
+        self._active_popover_name: Optional[str] = None
+        self._last_power: Optional[float] = None
+        self._boomer_curve: bool = False
+
+        self.setWindowTitle("Parabolix")
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setStyleSheet(APP_STYLESHEET)
+
+        # Popovers
+        self._angles_pop = AnglesPopover()
+        self._angles_pop.angle_selected.connect(self._on_angle_selected)
+        self._matrix_pop = MatrixPopover(include_30=self.include_30)
+        self._matrix_pop.cell_selected.connect(self._on_matrix_selected)
+        self._matrix_pop.include_30_toggled.connect(self._on_include_30_toggled)
+        self._calib_pop = CalibrationPopover()
+        self._calib_pop.profile_changed.connect(self._on_profile_changed)
+        self._calib_pop.profile_created.connect(self._on_profile_created)
+        self._calib_pop.params_changed.connect(self._on_params_changed)
+        self._calib_pop.save_requested.connect(self._on_save_mobiles)
+        self._calib_pop.restore_requested.connect(self._on_restore_mobile)
+        self._calib_pop.opacity_changed.connect(self._on_opacity_changed)
+        self._calib_pop.auto_opacity_toggled.connect(self._on_auto_opacity_toggled)
+        self._calib_pop.recenter_requested.connect(self.recenter_top)
+        self._calib_pop.github_repo_changed.connect(self._on_github_repo_changed)
+        self._calib_pop.check_update_requested.connect(lambda: self.check_for_updates(interactive=True))
+        self._calib_pop.install_update_requested.connect(self.install_available_update)
+        self._calib_pop.auto_check_toggled.connect(self._on_auto_check_toggled)
+
+        self._popovers: dict[str, QWidget] = {
+            "angles": self._angles_pop,
+            "matrix": self._matrix_pop,
+            "calibration": self._calib_pop,
+        }
+
+        self._build_ui()
+        self._populate_mobiles()
+        self._apply_collapse_state()
+        self.recalculate()
+        self._restore_position()
+        self._update_window_opacity()
+
+        self._tray: Optional[QSystemTrayIcon] = None
+        if enable_tray and QSystemTrayIcon.isSystemTrayAvailable():
+            self._setup_tray()
+
+        self._save_timer = QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.setInterval(400)
+        self._save_timer.timeout.connect(self._save_settings)
+
+        # Silent startup update check (skip in offscreen tests / when tray disabled)
+        if (
+            enable_tray
+            and os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen"
+            and self.check_updates_on_start
+            and is_valid_repo_slug(self.github_repo)
+        ):
+            QTimer.singleShot(2500, lambda: self.check_for_updates(interactive=False))
+
+    def _build_ui(self) -> None:
+        outer = QHBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+
+        # ---- Expanded Strip Widget ----
+        self._expanded_widget = QWidget()
+        self._expanded_widget.setFixedHeight(56)
+        row = QHBoxLayout(self._expanded_widget)
+        row.setContentsMargins(8, 6, 8, 6)
+        row.setSpacing(5)
+
+        row.addWidget(_DragGrip(self))
+
+        self._mobile_combo = QComboBox()
+        self._mobile_combo.setObjectName("mobileCombo")
+        self._mobile_combo.currentTextChanged.connect(self._on_mobile_changed)
+        row.addWidget(self._mobile_combo)
+
+        self._btn_dir = QPushButton("→")
+        self._btn_dir.setObjectName("hudBtn")
+        self._btn_dir.setFixedSize(28, 28)
+        self._btn_dir.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_dir.setToolTip("Inverter lado do tiro (Direita / Esquerda)")
+        self._btn_dir.clicked.connect(self.toggle_direction)
+        row.addWidget(self._btn_dir)
+
+        # Distance stepper
+        dist_box = _WheelStepper(
+            self.step_distance,
+            0.5,
+            1.0,
+            "Distância (partes, 8 = 1 tela).\nRodinha: ±0.5 · Shift+rodinha: ±1.0",
+        )
+        dist_box.setFixedHeight(28)
+        dl = QHBoxLayout(dist_box)
+        dl.setContentsMargins(3, 2, 3, 2)
+        dl.setSpacing(2)
+        d_minus = self._make_step_btn("−", lambda: self.step_distance(-0.5))
+        self._dist_lbl = QLabel("8.0p")
+        self._dist_lbl.setObjectName("monoValue")
+        self._dist_lbl.setStyleSheet("color: #bae6fd; min-width: 38px;")
+        self._dist_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        d_plus = self._make_step_btn("+", lambda: self.step_distance(0.5))
+        dl.addWidget(d_minus)
+        dl.addWidget(self._dist_lbl)
+        dl.addWidget(d_plus)
+        row.addWidget(dist_box)
+
+        # Angle stepper
+        ang_box = _WheelStepper(
+            self.step_angle,
+            1,
+            5,
+            "Ângulo (10°–80°).\nRodinha: ±1° · Shift+rodinha: ±5°",
+        )
+        ang_box.setFixedHeight(28)
+        al = QHBoxLayout(ang_box)
+        al.setContentsMargins(3, 2, 3, 2)
+        al.setSpacing(2)
+        a_minus = self._make_step_btn("−", lambda: self.step_angle(-1))
+        self._angle_lbl = QLabel("40°")
+        self._angle_lbl.setObjectName("monoValue")
+        self._angle_lbl.setStyleSheet("color: #fde68a; min-width: 30px;")
+        self._angle_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        a_plus = self._make_step_btn("+", lambda: self.step_angle(1))
+        al.addWidget(a_minus)
+        al.addWidget(self._angle_lbl)
+        al.addWidget(a_plus)
+        row.addWidget(ang_box)
+
+        # Wind compass + strength stepper + relative label
+        self._compass = WindCompassWidget(size=40)
+        self._compass.angle_changed.connect(self._on_wind_angle_changed)
+        self._compass.strength_delta.connect(self.step_wind)
+        row.addWidget(self._compass)
+
+        wind_col = QVBoxLayout()
+        wind_col.setContentsMargins(0, 0, 0, 0)
+        wind_col.setSpacing(2)
+        wind_box = _WheelStepper(
+            self.step_wind,
+            1,
+            5,
+            "Força do vento (0–26).\nRodinha: ±1 · Shift+rodinha: ±5",
+        )
+        wind_box.setFixedHeight(24)
+        wl = QHBoxLayout(wind_box)
+        wl.setContentsMargins(2, 1, 2, 1)
+        wl.setSpacing(2)
+        wl.addWidget(self._make_step_btn("−", lambda: self.step_wind(-1), size=19))
+        wl.addWidget(self._make_step_btn("+", lambda: self.step_wind(1), size=19))
+        self._wind_rel_lbl = QLabel("contra")
+        self._wind_rel_lbl.setObjectName("windLabel")
+        self._wind_rel_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        wind_col.addWidget(wind_box)
+        wind_col.addWidget(self._wind_rel_lbl)
+        row.addLayout(wind_col)
+
+        # Separator
+        sep = QFrame()
+        sep.setFrameShape(QFrame.Shape.VLine)
+        sep.setStyleSheet("color: rgba(255,255,255,40);")
+        sep.setFixedHeight(32)
+        row.addWidget(sep)
+
+        # Output block
+        out_col = QVBoxLayout()
+        out_col.setContentsMargins(0, 0, 0, 0)
+        out_col.setSpacing(1)
+        top_out = QHBoxLayout()
+        top_out.setContentsMargins(0, 0, 0, 0)
+        top_out.setSpacing(6)
+        self._power_lbl = QLabel("2.43")
+        self._power_lbl.setObjectName("powerBig")
+        self._power_lbl.setMinimumWidth(46)
+        self._pm_lbl = QLabel("2.47/2.39")
+        self._pm_lbl.setObjectName("pmLabel")
+        top_out.addWidget(self._power_lbl)
+        top_out.addWidget(self._pm_lbl)
+        self._meter = PowerMeterWidget(width=102, height=9)
+        out_col.addLayout(top_out)
+        out_col.addWidget(self._meter)
+        self._out_wrap = QWidget()
+        self._out_wrap.setLayout(out_col)
+        row.addWidget(self._out_wrap)
+
+        # Action buttons
+        self._btn_angles = self._make_action_btn("∠", "Tabela de ângulos (20°–80° + Mais seguro)", lambda: self.toggle_popover("angles"))
+        self._btn_matrix = self._make_action_btn("⊞", "Matriz Vento × Distância (1–16)", lambda: self.toggle_popover("matrix"))
+        self._btn_update = self._make_action_btn("↻", "Verificar / instalar atualizações do GitHub", self._on_update_bar_clicked)
+        self._btn_calib = self._make_action_btn("⚙", "Calibração, perfis e preferências", lambda: self.toggle_popover("calibration"))
+        self._btn_collapse = self._make_action_btn("—", "Recolher para pílula compacta", self.toggle_collapse)
+        btn_close = QPushButton("×")
+        btn_close.setObjectName("closeBtn")
+        btn_close.setFixedSize(24, 24)
+        btn_close.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_close.setToolTip("Fechar Parabolix")
+        btn_close.clicked.connect(self.quit_app)
+
+        for b in (self._btn_angles, self._btn_matrix, self._btn_update, self._btn_calib, self._btn_collapse, btn_close):
+            row.addWidget(b)
+
+        # ---- Collapsed Pill Widget ----
+        self._pill_widget = QWidget()
+        self._pill_widget.setFixedHeight(36)
+        prow = QHBoxLayout(self._pill_widget)
+        prow.setContentsMargins(10, 4, 8, 4)
+        prow.setSpacing(8)
+        prow.addWidget(_DragGrip(self))
+        self._pill_mobile = QLabel("Armor")
+        self._pill_mobile.setStyleSheet("color: #bae6fd; font-weight: 700; font-size: 12px;")
+        self._pill_angle = QLabel("40°")
+        self._pill_angle.setObjectName("monoValue")
+        self._pill_angle.setStyleSheet("color: #fde68a;")
+        self._pill_wind = QLabel("v1")
+        self._pill_wind.setObjectName("monoValue")
+        self._pill_wind.setStyleSheet("color: #cbd5e1;")
+        self._pill_power = QLabel("2.43")
+        self._pill_power.setStyleSheet("font-family: Consolas, monospace; font-size: 14px; font-weight: 800; color: #6ee7b7;")
+        btn_expand = self._make_action_btn("＋", "Expandir barra Parabolix", self.toggle_collapse)
+        prow.addWidget(self._pill_mobile)
+        prow.addWidget(self._pill_angle)
+        prow.addWidget(self._pill_wind)
+        prow.addWidget(self._pill_power)
+        prow.addWidget(btn_expand)
+
+        outer.addWidget(self._expanded_widget)
+        outer.addWidget(self._pill_widget)
+
+    def _make_step_btn(self, text: str, callback, size: int = 21) -> QPushButton:
+        btn = QPushButton(text)
+        btn.setObjectName("stepBtn")
+        btn.setFixedSize(size, size)
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.clicked.connect(callback)
+        return btn
+
+    def _make_action_btn(self, text: str, tooltip: str, callback) -> QPushButton:
+        btn = QPushButton(text)
+        btn.setObjectName("actionBtn")
+        btn.setFixedSize(24, 24)
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setToolTip(tooltip)
+        btn.clicked.connect(callback)
+        return btn
+
+    def _populate_mobiles(self) -> None:
+        self._mobile_combo.blockSignals(True)
+        self._mobile_combo.clear()
+        mobiles = self.mobiles_store.list_mobiles()
+        model = self._mobile_combo.model()
+        first_valid: Optional[str] = None
+
+        for cls_name in CLASS_ORDER:
+            group = [m for m in mobiles if m.mobile_class == cls_name]
+            if not group:
+                continue
+            self._mobile_combo.addItem(f"— {cls_name} —")
+            header_idx = self._mobile_combo.count() - 1
+            item = model.item(header_idx)
+            if item is not None:
+                item.setEnabled(False)
+            for m in group:
+                self._mobile_combo.addItem(m.name)
+                if first_valid is None:
+                    first_valid = m.name
+
+        # Any mobile outside standard class order
+        extras = [m for m in mobiles if m.mobile_class not in CLASS_ORDER]
+        for m in extras:
+            self._mobile_combo.addItem(m.name)
+            if first_valid is None:
+                first_valid = m.name
+
+        if self._mobile_combo.findText(self.mobile_name) >= 0:
+            self._mobile_combo.setCurrentText(self.mobile_name)
+        elif first_valid is not None:
+            self.mobile_name = first_valid
+            self._mobile_combo.setCurrentText(first_valid)
+
+        self._mobile_combo.blockSignals(False)
+
+    def _setup_tray(self) -> None:
+        self._tray = QSystemTrayIcon(_create_tray_icon(), self)
+        self._tray.setToolTip("Parabolix — Calculadora Flutuante")
+        menu = QMenu()
+        act_vis = QAction("Mostrar / Ocultar (F8)", self)
+        act_vis.triggered.connect(self.toggle_visibility)
+        act_lock = QAction("Travar / Destravar Click-Through (F9)", self)
+        act_lock.triggered.connect(self.toggle_click_through)
+        act_center = QAction("Centralizar no topo", self)
+        act_center.triggered.connect(self.recenter_top)
+        act_upd = QAction("Verificar atualizações", self)
+        act_upd.triggered.connect(self._on_update_bar_clicked)
+        act_quit = QAction("Sair", self)
+        act_quit.triggered.connect(self.quit_app)
+        menu.addAction(act_vis)
+        menu.addAction(act_lock)
+        menu.addAction(act_center)
+        menu.addAction(act_upd)
+        menu.addSeparator()
+        menu.addAction(act_quit)
+        self._tray.setContextMenu(menu)
+        self._tray.activated.connect(self._on_tray_activated)
+        self._tray.show()
+
+    def _on_tray_activated(self, reason) -> None:
+        if reason == QSystemTrayIcon.ActivationReason.DoubleClick:
+            self.toggle_visibility()
+
+    def current_mobile(self) -> MobileParams:
+        return self.mobiles_store.get_mobile(self.mobile_name)
+
+    def current_power_text(self) -> str:
+        if self._boomer_curve:
+            return "curva"
+        return format_power(self._last_power)
+
+    def recalculate(self) -> None:
+        mobile = self.current_mobile()
+        boomer_curve = is_boomer_headwind(mobile, self.direction, float(self.wind_strength), float(self.wind_deg))
+        self._boomer_curve = boomer_curve
+
+        # Update common controls
+        self._btn_dir.setText("→" if self.direction >= 0 else "←")
+        self._dist_lbl.setText(f"{self.distance:.1f}p")
+        self._angle_lbl.setText(f"{self.angle}°")
+        self._compass.set_wind(self.wind_strength, self.wind_deg)
+        w_label = wind_direction_label(self.direction, self.wind_strength, self.wind_deg)
+        self._wind_rel_lbl.setText(w_label)
+
+        if boomer_curve:
+            self._last_power = None
+            p_text = "curva"
+            self._power_lbl.setText(p_text)
+            self._power_lbl.setProperty("boomerCurve", "true")
+            self._power_lbl.setProperty("outOfRange", "false")
+            self._power_lbl.style().unpolish(self._power_lbl)
+            self._power_lbl.style().polish(self._power_lbl)
+            self._pm_lbl.setText("backshot")
+            self._meter.set_power(None)
+            self._out_wrap.setToolTip(
+                "Boomer com vento contra faz curva (backshot).\n"
+                "Esse caso não segue parábola simples."
+            )
+            self._pill_power.setStyleSheet(
+                "font-family: Consolas, monospace; font-size: 13px; font-weight: 800; color: #fbbf24;"
+            )
+        else:
+            p = calc_power(mobile, self.direction, self.distance, float(self.angle), float(self.wind_strength), float(self.wind_deg))
+            p_nowind = calc_power(mobile, self.direction, self.distance, float(self.angle), 0.0, 0.0)
+            p_minus = calc_power(mobile, self.direction, self.distance, float(max(MIN_ANGLE, self.angle - 1)), float(self.wind_strength), float(self.wind_deg))
+            p_plus = calc_power(mobile, self.direction, self.distance, float(min(MAX_ANGLE, self.angle + 1)), float(self.wind_strength), float(self.wind_deg))
+            self._last_power = p
+
+            p_text = format_power(p)
+            self._power_lbl.setText(p_text)
+            self._power_lbl.setProperty("boomerCurve", "false")
+            self._power_lbl.setProperty("outOfRange", "true" if p is None else "false")
+            self._power_lbl.style().unpolish(self._power_lbl)
+            self._power_lbl.style().polish(self._power_lbl)
+            self._pm_lbl.setText(f"{format_power(p_minus)}/{format_power(p_plus)}")
+            self._meter.set_power(p)
+
+            self._out_wrap.setToolTip(
+                f"{mobile.name} · {self.angle}° · {self.distance:.1f}p ({self.distance / PARTS_PER_SCREEN:.2f} tela)\n"
+                f"Força: {p_text} ({breakdown_power(p)})\n"
+                f"Sem vento: {format_power(p_nowind)}\n"
+                f"Vento: {self.wind_strength} {w_label} ({self.wind_deg}°)"
+            )
+            self._pill_power.setStyleSheet(
+                f"font-family: Consolas, monospace; font-size: 14px; font-weight: 800; color: {'#fda4af' if p is None else '#6ee7b7'};"
+            )
+
+        # Update collapsed pill
+        self._pill_mobile.setText(mobile.name)
+        self._pill_angle.setText(f"{self.angle}°")
+        self._pill_wind.setText(f"v{self.wind_strength}")
+        self._pill_power.setText(p_text)
+
+        # Refresh active popover if visible
+        if self._active_popover_name == "angles":
+            self._angles_pop.refresh(mobile, self.direction, self.distance, self.angle, self.wind_strength, self.wind_deg)
+            self.reposition_active_popover()
+        elif self._active_popover_name == "matrix":
+            self._matrix_pop.refresh(mobile, self.direction, self.distance, self.angle, self.wind_strength, self.wind_deg, self.include_30)
+            self.reposition_active_popover()
+        elif self._active_popover_name == "calibration":
+            self._calib_pop.refresh(
+                self.mobiles_store.profile_names(),
+                self.mobiles_store.active_profile,
+                mobile,
+                (self.direction, self.distance, self.angle, self.wind_strength, self.wind_deg),
+                self.active_opacity,
+                self.auto_opacity,
+                self.hotkey_status,
+                github_repo=self.github_repo,
+                check_updates_on_start=self.check_updates_on_start,
+            )
+            self.reposition_active_popover()
+
+    def _schedule_save(self) -> None:
+        self._save_timer.start()
+
+    def _save_settings(self) -> None:
+        self.settings_store.set("mobile", self.mobile_name)
+        self.settings_store.set("direction", self.direction)
+        self.settings_store.set("distance", self.distance)
+        self.settings_store.set("angle", self.angle)
+        self.settings_store.set("wind_strength", self.wind_strength)
+        self.settings_store.set("wind_deg", self.wind_deg)
+        self.settings_store.set("opacity", round(self.active_opacity, 2))
+        self.settings_store.set("auto_opacity", self.auto_opacity)
+        self.settings_store.set("collapsed", self.collapsed)
+        self.settings_store.set("include_30_in_matrix", self.include_30)
+        self.settings_store.set("github_repo", self.github_repo)
+        self.settings_store.set("check_updates_on_start", self.check_updates_on_start)
+        self.settings_store.save()
+
+    def persist_position(self) -> None:
+        pos = self.pos()
+        self.settings_store.set("x", pos.x())
+        self.settings_store.set("y", pos.y())
+        self.settings_store.save()
+
+    def _restore_position(self) -> None:
+        x = self.settings_store.get("x")
+        y = self.settings_store.get("y")
+        if x is not None and y is not None:
+            screen = QApplication.primaryScreen()
+            if screen is not None:
+                geo = screen.availableGeometry()
+                nx = int(_clamp(float(x), geo.left(), geo.right() - 80))
+                ny = int(_clamp(float(y), geo.top(), geo.bottom() - 40))
+                self.move(nx, ny)
+                return
+        self.recenter_top()
+
+    def recenter_top(self) -> None:
+        screen = QApplication.primaryScreen()
+        self.adjustSize()
+        if screen is not None:
+            geo = screen.availableGeometry()
+            nx = geo.left() + (geo.width() - self.width()) // 2
+            ny = geo.top() + 8
+            self.move(nx, ny)
+            self.reposition_active_popover()
+            self.persist_position()
+
+    # ---- Actions & Slots ----
+    def _on_mobile_changed(self, text: str) -> None:
+        if not text or text.startswith("—"):
+            return
+        self.mobile_name = text
+        self.recalculate()
+        self._schedule_save()
+
+    def toggle_direction(self) -> None:
+        self.direction = -1 if self.direction >= 0 else 1
+        self.recalculate()
+        self._schedule_save()
+
+    def step_distance(self, delta: float) -> None:
+        self.distance = float(_clamp(round((self.distance + delta) * 2.0) / 2.0, 1.0, 16.0))
+        self.recalculate()
+        self._schedule_save()
+
+    def step_angle(self, delta: float) -> None:
+        self.angle = int(_clamp(self.angle + int(round(delta)), MIN_ANGLE, MAX_ANGLE))
+        self.recalculate()
+        self._schedule_save()
+
+    def step_wind(self, delta: float) -> None:
+        self.wind_strength = int(_clamp(self.wind_strength + int(round(delta)), MIN_WIND, MAX_WIND))
+        self.recalculate()
+        self._schedule_save()
+
+    def _on_wind_angle_changed(self, deg: int) -> None:
+        self.wind_deg = int(deg) % 360
+        self.recalculate()
+        self._schedule_save()
+
+    def _on_angle_selected(self, angle: int) -> None:
+        self.angle = int(_clamp(angle, MIN_ANGLE, MAX_ANGLE))
+        self.recalculate()
+        self._schedule_save()
+
+    def _on_matrix_selected(self, angle: int, dist: float) -> None:
+        self.angle = int(_clamp(angle, MIN_ANGLE, MAX_ANGLE))
+        self.distance = float(_clamp(dist, 1.0, 16.0))
+        self.recalculate()
+        self._schedule_save()
+
+    def _on_include_30_toggled(self, checked: bool) -> None:
+        self.include_30 = checked
+        self.recalculate()
+        self._schedule_save()
+
+    def _on_profile_changed(self, profile_name: str) -> None:
+        if self.mobiles_store.set_active_profile(profile_name):
+            self._populate_mobiles()
+            self.recalculate()
+
+    def _on_profile_created(self, profile_name: str) -> None:
+        if self.mobiles_store.create_profile(profile_name):
+            self.recalculate()
+
+    def _on_params_changed(self, params: MobileParams) -> None:
+        self.mobiles_store.update_mobile(params, save_now=False)
+        self.recalculate()
+
+    def _on_save_mobiles(self) -> None:
+        self.mobiles_store.save()
+
+    def _on_restore_mobile(self) -> None:
+        self.mobiles_store.restore_mobile_default(self.mobile_name)
+        self.recalculate()
+
+    def _on_opacity_changed(self, value: float) -> None:
+        self.active_opacity = float(_clamp(value, 0.40, 1.00))
+        self._update_window_opacity()
+        self._schedule_save()
+
+    def _on_auto_opacity_toggled(self, enabled: bool) -> None:
+        self.auto_opacity = enabled
+        self._update_window_opacity()
+        self._schedule_save()
+
+    # ---- GitHub Auto-Update ----
+    def _set_update_badge(self, available: bool, tag: Optional[str] = None) -> None:
+        self._btn_update.setProperty("updateAvailable", "true" if available else "false")
+        self._btn_update.style().unpolish(self._btn_update)
+        self._btn_update.style().polish(self._btn_update)
+        if available and tag:
+            self._btn_update.setToolTip(f"Atualização {tag} disponível! Clique para abrir e instalar.")
+        else:
+            self._btn_update.setToolTip("Verificar / instalar atualizações do GitHub")
+
+    def _on_github_repo_changed(self, repo: str) -> None:
+        clean = repo.strip()
+        if clean != self.github_repo:
+            self.github_repo = clean
+            self._available_release = None
+            self._set_update_badge(False)
+            self._schedule_save()
+
+    def _on_auto_check_toggled(self, enabled: bool) -> None:
+        self.check_updates_on_start = enabled
+        self._schedule_save()
+
+    def _on_update_bar_clicked(self) -> None:
+        if not self.isVisible():
+            self.show()
+            self.raise_()
+        if not is_valid_repo_slug(self.github_repo):
+            if self._active_popover_name != "calibration":
+                self.toggle_popover("calibration")
+            self._calib_pop.set_update_ui_state(
+                "Informe o repositório (usuario/repo) abaixo para ativar.",
+                busy=False,
+                update_tag=None,
+                is_error=False,
+            )
+            self.reposition_active_popover()
+            return
+        if self._available_release is not None:
+            if self._active_popover_name != "calibration":
+                self.toggle_popover("calibration")
+            self._calib_pop.set_update_ui_state(
+                f"Nova versão {self._available_release.tag_name} disponível!",
+                busy=False,
+                update_tag=self._available_release.tag_name,
+            )
+            self.reposition_active_popover()
+            return
+        self.check_for_updates(interactive=True)
+
+    def check_for_updates(self, interactive: bool = True) -> None:
+        if self._check_worker is not None and self._check_worker.isRunning():
+            return
+        if not is_valid_repo_slug(self.github_repo):
+            if interactive:
+                if self._active_popover_name != "calibration":
+                    self.toggle_popover("calibration")
+                self._calib_pop.set_update_ui_state(
+                    "Formato inválido. Use usuario/repositorio.",
+                    busy=False,
+                    is_error=True,
+                )
+            return
+
+        if interactive:
+            if self._active_popover_name != "calibration":
+                self.toggle_popover("calibration")
+            self._calib_pop.set_update_ui_state("Verificando no GitHub...", busy=True)
+
+        self._check_worker = UpdateCheckWorker(self.github_repo, __version__, self)
+        self._check_worker.checked.connect(lambda info, newer, msg: self._on_update_checked(info, newer, msg, interactive))
+        self._check_worker.failed.connect(lambda err: self._on_update_check_failed(err, interactive))
+        self._check_worker.start()
+
+    def _on_update_checked(self, info: Optional[ReleaseInfo], is_newer: bool, msg: str, interactive: bool) -> None:
+        if is_newer and info is not None:
+            self._available_release = info
+            self._set_update_badge(True, info.tag_name)
+            self._calib_pop.set_update_ui_state(msg, busy=False, update_tag=info.tag_name)
+            if self._tray is not None and not interactive:
+                self._tray.showMessage("Parabolix", f"{msg} Clique em ↻ para atualizar.", QSystemTrayIcon.MessageIcon.Information, 3500)
+        else:
+            self._available_release = None
+            self._set_update_badge(False)
+            if interactive:
+                self._calib_pop.set_update_ui_state(msg, busy=False, update_tag=None)
+        if self._active_popover_name == "calibration":
+            self.reposition_active_popover()
+
+    def _on_update_check_failed(self, err: str, interactive: bool) -> None:
+        if interactive:
+            self._calib_pop.set_update_ui_state(err, busy=False, is_error=True)
+            if self._active_popover_name == "calibration":
+                self.reposition_active_popover()
+
+    def install_available_update(self) -> None:
+        if self._available_release is None:
+            return
+        if self._download_worker is not None and self._download_worker.isRunning():
+            return
+        self._calib_pop.set_update_ui_state(
+            "Baixando atualização...",
+            busy=True,
+            update_tag=self._available_release.tag_name,
+        )
+        self._download_worker = UpdateDownloadWorker(self._available_release, get_base_dir(), self)
+        self._download_worker.progress.connect(self._on_download_progress)
+        self._download_worker.ready_to_restart.connect(self._on_update_ready)
+        self._download_worker.failed.connect(self._on_download_failed)
+        self._download_worker.start()
+
+    def _on_download_progress(self, pct: int) -> None:
+        tag = self._available_release.tag_name if self._available_release else None
+        self._calib_pop.set_update_ui_state(f"Baixando atualização... {pct}%", busy=True, update_tag=tag)
+
+    def _on_update_ready(self, payload: str) -> None:
+        mode, _, detail = payload.partition(":")
+        if mode == "frozen":
+            self._calib_pop.set_update_ui_state(detail or "Reiniciando...", busy=True)
+            QTimer.singleShot(300, self.quit_app)
+        elif mode == "browser":
+            QDesktopServices.openUrl(QUrl(detail))
+            tag = self._available_release.tag_name if self._available_release else None
+            self._calib_pop.set_update_ui_state(
+                "Página da release aberta no navegador para download.",
+                busy=False,
+                update_tag=tag,
+            )
+        else:
+            self._available_release = None
+            self._set_update_badge(False)
+            self._calib_pop.set_update_ui_state(detail or "Atualizado! Reinicie o Parabolix.", busy=False)
+
+    def _on_download_failed(self, err: str) -> None:
+        tag = self._available_release.tag_name if self._available_release else None
+        self._calib_pop.set_update_ui_state(err, busy=False, update_tag=tag, is_error=True)
+
+    def toggle_popover(self, name: str) -> None:
+        if self._active_popover_name == name:
+            self.close_popovers()
+            return
+        self.close_popovers()
+        if name not in self._popovers:
+            return
+        self._active_popover_name = name
+        self.recalculate()
+        pop = self._popovers[name]
+        self.reposition_active_popover()
+        pop.show()
+        self._sync_action_button_states()
+        self._update_window_opacity()
+
+    def close_popovers(self) -> None:
+        self._active_popover_name = None
+        for pop in self._popovers.values():
+            pop.hide()
+        self._sync_action_button_states()
+        self._update_window_opacity()
+
+    def _sync_action_button_states(self) -> None:
+        mapping = {
+            "angles": self._btn_angles,
+            "matrix": self._btn_matrix,
+            "calibration": self._btn_calib,
+        }
+        for key, btn in mapping.items():
+            btn.setProperty("active", "true" if self._active_popover_name == key else "false")
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+
+    def reposition_active_popover(self) -> None:
+        if not self._active_popover_name:
+            return
+        pop = self._popovers[self._active_popover_name]
+        pop.adjustSize()
+        bar_geo = self.frameGeometry()
+        px = bar_geo.right() - pop.width()
+        py = bar_geo.bottom() + 6
+
+        screen = QApplication.screenAt(bar_geo.center()) or QApplication.primaryScreen()
+        if screen is not None:
+            geo = screen.availableGeometry()
+            if py + pop.height() > geo.bottom():
+                py = bar_geo.top() - pop.height() - 6
+            px = int(_clamp(px, geo.left() + 4, geo.right() - pop.width() - 4))
+            py = int(_clamp(py, geo.top() + 4, geo.bottom() - pop.height() - 4))
+        pop.move(px, py)
+
+    def _apply_collapse_state(self) -> None:
+        if self.collapsed:
+            self.close_popovers()
+            self._expanded_widget.hide()
+            self._pill_widget.show()
+        else:
+            self._pill_widget.hide()
+            self._expanded_widget.show()
+        self.adjustSize()
+
+    def toggle_collapse(self) -> None:
+        self.collapsed = not self.collapsed
+        self._apply_collapse_state()
+        self._schedule_save()
+
+    def toggle_visibility(self) -> None:
+        if self.isVisible():
+            self.close_popovers()
+            self.hide()
+        else:
+            self.show()
+            self.raise_()
+
+    def toggle_click_through(self) -> None:
+        self.click_through = not self.click_through
+        if self.click_through:
+            self.close_popovers()
+        set_click_through(int(self.winId()), self.click_through)
+        self._update_window_opacity()
+        self.update()
+        if self._tray is not None:
+            state_txt = "TRAVADO (cliques passam para o jogo)" if self.click_through else "DESTRAVADO"
+            self._tray.showMessage("Parabolix", f"Modo click-through: {state_txt}", QSystemTrayIcon.MessageIcon.Information, 1600)
+
+    def _update_window_opacity(self) -> None:
+        if self.click_through:
+            target = max(0.32, self.active_opacity - 0.16)
+        elif self.auto_opacity and not self._hovered and self._active_popover_name is None:
+            target = self.idle_opacity
+        else:
+            target = self.active_opacity
+        self.setWindowOpacity(target)
+
+    def enterEvent(self, event) -> None:
+        self._hovered = True
+        self._update_window_opacity()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._hovered = False
+        self._update_window_opacity()
+        super().leaveEvent(event)
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        rect = self.rect().adjusted(1, 1, -1, -1)
+        radius = rect.height() / 2.0 if self.collapsed else 12.0
+        painter.setBrush(QColor(12, 18, 28, 232))
+        border_color = QColor(251, 191, 36, 200) if self.click_through else QColor(148, 186, 232, 95)
+        painter.setPen(QPen(border_color, 1.4))
+        painter.drawRoundedRect(rect, radius, radius)
+
+    def quit_app(self) -> None:
+        self.close_popovers()
+        self._save_settings()
+        self.persist_position()
+        if self._tray is not None:
+            self._tray.hide()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
+
+    def closeEvent(self, event) -> None:
+        self.close_popovers()
+        self._save_settings()
+        if self._tray is not None:
+            self._tray.hide()
+        super().closeEvent(event)
