@@ -69,140 +69,216 @@ def is_image_blank_or_black(img: QImage) -> bool:
     return (max_lum - min_lum) < 6.0
 
 
-def _normalize_image(img: QImage) -> QImage:
-    return img.convertToFormat(QImage.Format.Format_RGB32).scaled(
-        NORM_SIZE,
-        NORM_SIZE,
-        Qt.AspectRatioMode.IgnoreAspectRatio,
-        Qt.TransformationMode.SmoothTransformation,
-    )
-
-
 def _ang_diff(a: float, b: float) -> float:
     diff = abs(a - b) % 360.0
     return min(diff, 360.0 - diff)
 
 
+def _locate_inner_ellipse(lum: np.ndarray) -> tuple[float, float, float, float, bool]:
+    """2-pass 36-ray scan for the dark inner bezel ring (handles 4:3 circles & 16:9 ovals)."""
+    h, w = lum.shape
+    cx, cy = (w - 1) / 2.0, (h - 1) / 2.0
+    rx, ry = w * 0.48, h * 0.48
+    found_bezel = False
+
+    for _ in range(2):
+        pts_x: list[float] = []
+        pts_y: list[float] = []
+        crossed_count = 0
+        r_min = max(5, int(min(w, h) * 0.28))
+        r_max = int(max(w, h) * 0.56)
+        for k in range(36):
+            rad = math.radians(k * 10.0)
+            ca, sa = math.cos(rad), -math.sin(rad)
+            best_l = 999.0
+            best_r = -1
+            best_pt: Optional[tuple[int, int]] = None
+            crossed_bright = False
+            for r in range(r_min, r_max):
+                x = int(round(cx + r * ca))
+                y = int(round(cy + r * sa))
+                if x < 0 or x >= w or y < 0 or y >= h:
+                    break
+                v = float(lum[y, x])
+                if v < best_l:
+                    best_l = v
+                    best_r = r
+                    best_pt = (x, y)
+                if best_l < 58.0 and v > best_l + 22.0:
+                    crossed_bright = True
+                    break
+            if best_pt is not None and best_l < 66.0 and (crossed_bright or best_r >= int(min(w, h) * 0.36)):
+                pts_x.append(float(best_pt[0]))
+                pts_y.append(float(best_pt[1]))
+                if crossed_bright:
+                    crossed_count += 1
+        if len(pts_x) >= 22 and crossed_count >= 14:
+            xs = np.array(pts_x, dtype=np.float32)
+            ys = np.array(pts_y, dtype=np.float32)
+            x_lo, x_hi = float(np.percentile(xs, 6)), float(np.percentile(xs, 94))
+            y_lo, y_hi = float(np.percentile(ys, 6)), float(np.percentile(ys, 94))
+            new_rx = 0.5 * (x_hi - x_lo)
+            new_ry = 0.5 * (y_hi - y_lo)
+            if new_rx >= w * 0.28 and new_ry >= h * 0.28:
+                cx = 0.5 * (x_lo + x_hi)
+                cy = 0.5 * (y_lo + y_hi)
+                rx, ry = new_rx, new_ry
+                found_bezel = True
+        else:
+            break
+    return cx, cy, rx, ry, found_bezel
+
+
 def detect_wind_direction(img: QImage, invert_180: bool = False) -> tuple[Optional[int], float]:
-    """Estimate 360-degree wind arrow direction (0=right, 90=up, 180=left, 270=down)."""
+    """Estimate 360-degree wind arrow direction (0=right, 90=up, 180=left, 270=down).
+
+    Handles both edge-on arrows and 3D delta ('paper-airplane') arrows with uneven
+    two-face lighting, as well as 16:9 stretched oval bezels and rectangular ROIs.
+    """
     if is_image_blank_or_black(img):
         return None, 0.0
-
-    norm = _normalize_image(img)
-    cx = (NORM_SIZE - 1) / 2.0
-    cy = (NORM_SIZE - 1) / 2.0
-
-    ring_lums: list[float] = []
-    pixels: list[tuple[float, float, float, int, int, int, float]] = []
-
-    for y in range(NORM_SIZE):
-        dy = y - cy
-        for x in range(NORM_SIZE):
-            dx = x - cx
-            dist = math.hypot(dx, dy)
-            if 8.0 <= dist <= 25.5:
-                c = norm.pixelColor(x, y)
-                r, g, b = c.red(), c.green(), c.blue()
-                lum = 0.299 * r + 0.587 * g + 0.114 * b
-                ring_lums.append(lum)
-                pixels.append((dx, dy, dist, r, g, b, lum))
-
-    if not ring_lums:
+    w0, h0 = img.width(), img.height()
+    if w0 < 12 or h0 < 12:
         return None, 0.0
 
-    ring_lums.sort()
-    bg_lum = ring_lums[int(len(ring_lums) * 0.25)]
+    scale = min(1.0, 72.0 / max(w0, h0))
+    if scale < 1.0:
+        nw = max(16, int(round(w0 * scale)))
+        nh = max(16, int(round(h0 * scale)))
+        work = img.convertToFormat(QImage.Format.Format_RGBA8888).scaled(
+            nw,
+            nh,
+            Qt.AspectRatioMode.IgnoreAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+    else:
+        work = img.convertToFormat(QImage.Format.Format_RGBA8888)
 
-    # Build 72-bin (5° each) angular histogram of arrow signal
-    num_bins = 72
-    bins = [0.0] * num_bins
-    total_weight = 0.0
-    weighted_pts: list[tuple[float, float, float, float]] = []
+    rgb = _qimage_to_rgb_array(work).astype(np.float32)
+    h, w, _ = rgb.shape
+    r_ch, g_ch, b_ch = rgb[:, :, 0], rgb[:, :, 1], rgb[:, :, 2]
+    lum = 0.299 * r_ch + 0.587 * g_ch + 0.114 * b_ch
+    warm = np.maximum(0.0, r_ch - b_ch)
+    vivid = np.maximum(np.maximum(r_ch, g_ch), b_ch) - np.minimum(np.minimum(r_ch, g_ch), b_ch)
 
-    for dx, dy, dist, r, g, b, lum in pixels:
-        warm = max(0.0, float(r - b))
-        vivid = float(max(r, g, b) - min(r, g, b))
-        bright_delta = max(0.0, lum - bg_lum - 18.0)
+    cx, cy, rx, ry, found_bezel = _locate_inner_ellipse(lum)
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    if not found_bezel:
+        ux0 = (xx - cx) / max(rx, 1.0)
+        uy0 = (yy - cy) / max(ry, 1.0)
+        rn0 = np.hypot(ux0, uy0)
+        inner_ref = lum[(rn0 >= 0.30) & (rn0 <= 0.72)]
+        if inner_ref.size >= 16:
+            inner_med = float(np.median(inner_ref))
+            for frac in np.linspace(0.76, 0.96, 11):
+                ring_vals = lum[(rn0 >= frac - 0.025) & (rn0 <= frac + 0.025)]
+                if ring_vals.size >= 16 and float(np.median(ring_vals)) > inner_med + 35.0:
+                    rx *= float(frac - 0.04)
+                    ry *= float(frac - 0.04)
+                    found_bezel = True
+                    break
+    ux = (xx - cx) / max(rx, 1.0)
+    uy = (yy - cy) / max(ry, 1.0)
+    r_norm = np.hypot(ux, uy)
+    ang = (np.degrees(np.arctan2(-uy, ux)) + 360.0) % 360.0
 
-        # Favor warm-gold/colored arrow pixels (like GB WC) and vivid cyan/yellow arrows
-        score = 0.0
-        if warm > 24.0 and lum > bg_lum + 15.0:
-            score = warm * 1.45 + bright_delta * 0.45
-        elif vivid > 34.0 and lum > bg_lum + 22.0 and dist >= 10.0:
-            score = vivid * 0.9 + bright_delta * 0.35
+    dx_lim, dy_lim = (0.58, 0.48) if found_bezel else (0.66, 0.56)
+    r_max_lim = 0.89 if found_bezel else 0.96
+    in_digit = ((ux / dx_lim) ** 2 + (uy / dy_lim) ** 2) <= 1.0
+    disc = (r_norm >= 0.36) & (r_norm <= r_max_lim) & (~in_digit)
+    if np.count_nonzero(disc) < 20:
+        return None, 0.0
 
-        if score <= 0.0:
+    # Cancel 3D glass-dish lighting gradient by fitting a plane to the darker 60% of disc pixels
+    od_lum = lum[disc]
+    p60 = float(np.percentile(od_lum, 60))
+    bg_mask = disc & (lum <= p60)
+    if np.count_nonzero(bg_mask) >= 12:
+        a_mat = np.column_stack([ux[bg_mask], uy[bg_mask], np.ones(np.count_nonzero(bg_mask), dtype=np.float32)])
+        coeffs, *_ = np.linalg.lstsq(a_mat, lum[bg_mask], rcond=None)
+        bg_plane = coeffs[0] * ux + coeffs[1] * uy + coeffs[2]
+    else:
+        bg_plane = np.full_like(lum, float(np.median(od_lum)))
+
+    lum_ex = np.maximum(0.0, lum - bg_plane - 18.0)
+    warm_ex = np.maximum(0.0, warm - 22.0) * 0.45
+    vivid_ex = np.maximum(0.0, vivid - 30.0) * 0.20
+    fg = np.where(
+        disc & ((lum_ex > 0.0) | ((warm > 26.0) & (lum > bg_plane + 8.0))),
+        lum_ex + warm_ex + vivid_ex,
+        0.0,
+    )
+    if float(np.sum(fg)) < 100.0:
+        return None, 0.0
+
+    bin_idx = (ang // 5.0).astype(np.int32) % 72
+    w_fg = fg * (0.35 + 0.95 * np.clip(r_norm, 0.0, 1.0))
+    outer_fg = np.where(r_norm >= 0.62, fg, 0.0)
+
+    energy = np.bincount(bin_idx.ravel(), weights=w_fg.ravel(), minlength=72).astype(np.float64)
+    outer_e = np.bincount(bin_idx.ravel(), weights=outer_fg.ravel(), minlength=72).astype(np.float64)
+    r_sum = np.bincount(bin_idx.ravel(), weights=(w_fg * r_norm).ravel(), minlength=72).astype(np.float64)
+
+    e_sm = 0.25 * np.roll(energy, 1) + 0.50 * energy + 0.25 * np.roll(energy, -1)
+    o_sm = 0.25 * np.roll(outer_e, 1) + 0.50 * outer_e + 0.25 * np.roll(outer_e, -1)
+    total_e = float(np.sum(e_sm))
+    if total_e <= 1e-6:
+        return None, 0.0
+    e_norm = e_sm / total_e
+    o_norm = o_sm / max(float(np.sum(o_sm)), 1e-6)
+
+    scores = np.zeros(72, dtype=np.float64)
+    for i in range(72):
+        nose_bins = [(i + k) % 72 for k in range(-3, 4)]
+        nose_narrow = [(i + k) % 72 for k in range(-2, 3)]
+        flank_l = [(i + k) % 72 for k in range(9, 23)]
+        flank_r = [(i - k) % 72 for k in range(9, 23)]
+        rear_l = [(i + 36 + k) % 72 for k in range(2, 12)]
+        rear_r = [(i + 36 - k) % 72 for k in range(2, 12)]
+        rear_c = [(i + 36 + k) % 72 for k in range(-3, 4)]
+
+        nose_e = float(np.sum(e_norm[nose_bins]))
+        if nose_e < 0.08:
+            scores[i] = -1.0
             continue
 
-        # Weight slightly outward so the arrow tip & shaft dominate center digits
-        r_weight = 0.4 + 0.8 * (dist / 26.5)
-        w = score * r_weight
-        ang = (math.degrees(math.atan2(-dy, dx)) + 360.0) % 360.0
-        idx = int(ang // 5.0) % num_bins
-        bins[idx] += w
-        total_weight += w
-        weighted_pts.append((ang, dist, w, score))
+        nose_o = float(np.sum(o_norm[nose_narrow]))
+        flank_e = float(np.sum(e_norm[flank_l]) + np.sum(e_norm[flank_r]))
+        rl = float(np.sum(e_norm[rear_l]))
+        rr = float(np.sum(e_norm[rear_r]))
+        rc = float(np.sum(e_norm[rear_c]))
+        rear_total = float(np.sum(e_norm[[(i + 36 + k) % 72 for k in range(-11, 12)]]))
+        delta_sym = 2.0 * min(rl, rr)
 
-    if total_weight < 450.0 or len(weighted_pts) < 12:
+        nose_w_sum = float(np.sum(energy[nose_bins]))
+        nose_r_mean = float(np.sum(r_sum[nose_bins])) / max(nose_w_sum, 1e-6)
+
+        score = (
+            1.40 * nose_e
+            + 0.70 * nose_o
+            + 0.35 * rear_total
+            + 1.35 * delta_sym
+            - 2.10 * flank_e
+            + 0.25 * nose_r_mean
+        )
+        if delta_sym < 0.10:
+            score += 0.45 * (nose_e - rc)
+        scores[i] = score
+
+    best_i = int(np.argmax(scores))
+    best_score = float(scores[best_i])
+    if best_score <= 0.0:
         return None, 0.0
 
-    # Smooth circularly with [0.25, 0.5, 0.25]
-    smoothed = [
-        0.25 * bins[(i - 1) % num_bins] + 0.5 * bins[i] + 0.25 * bins[(i + 1) % num_bins]
-        for i in range(num_bins)
-    ]
-
-    # Pick strongest axis (i vs i + 36 -> opposite halves)
-    best_axis_idx = 0
-    best_axis_val = -1.0
-    half = num_bins // 2
-    for i in range(half):
-        pair_val = smoothed[i] + smoothed[i + half]
-        if pair_val > best_axis_val:
-            best_axis_val = pair_val
-            best_axis_idx = i
-
-    axis_deg_a = best_axis_idx * 5.0 + 2.5
-    axis_deg_b = (axis_deg_a + 180.0) % 360.0
-
-    # Resolve tip vs tail along the axis:
-    # A wide arrowhead concentrates mass further out and/or more intensely on one end
-    def _half_metrics(target_deg: float) -> tuple[float, float, float]:
-        w_sum = 0.0
-        r_sum = 0.0
-        near_peak = 0.0
-        for ang, dist, w, _ in weighted_pts:
-            d = _ang_diff(ang, target_deg)
-            if d <= 28.0:
-                w_sum += w
-                r_sum += w * dist
-            if d <= 18.0:
-                near_peak += w
-        mean_r = (r_sum / w_sum) if w_sum > 0.0 else 0.0
-        return w_sum, mean_r, near_peak
-
-    wa, ra, pa = _half_metrics(axis_deg_a)
-    wb, rb, pb = _half_metrics(axis_deg_b)
-
-    # Combine radial reach and angular mass to pick the tip direction
-    if abs(pa - pb) > 0.12 * max(pa, pb, 1.0):
-        chosen_deg = axis_deg_a if pa > pb else axis_deg_b
-    elif abs(ra - rb) > 0.4:
-        chosen_deg = axis_deg_a if ra > rb else axis_deg_b
-    else:
-        chosen_deg = axis_deg_a if wa >= wb else axis_deg_b
-
-    # Refine chosen angle using weighted circular mean within ±22° of chosen_deg
-    sin_s = 0.0
-    cos_s = 0.0
-    ref_w = 0.0
-    for ang, _dist, w, _ in weighted_pts:
-        if _ang_diff(ang, chosen_deg) <= 22.0:
-            rad = math.radians(ang)
-            sin_s += w * math.sin(rad)
-            cos_s += w * math.cos(rad)
-            ref_w += w
-    if ref_w > 0.0 and (abs(sin_s) > 1e-6 or abs(cos_s) > 1e-6):
+    chosen_deg = best_i * 5.0 + 2.5
+    ang_diff = np.abs(ang - chosen_deg) % 360.0
+    ang_diff = np.minimum(ang_diff, 360.0 - ang_diff)
+    ref_mask = disc & (w_fg > 0.0) & (ang_diff <= 20.0)
+    if np.any(ref_mask):
+        rads = np.radians(ang[ref_mask])
+        ws = w_fg[ref_mask]
+        sin_s = float(np.sum(ws * np.sin(rads)))
+        cos_s = float(np.sum(ws * np.cos(rads)))
         refined = (math.degrees(math.atan2(sin_s, cos_s)) + 360.0) % 360.0
     else:
         refined = chosen_deg
@@ -210,13 +286,7 @@ def detect_wind_direction(img: QImage, invert_180: bool = False) -> tuple[Option
     if invert_180:
         refined = (refined + 180.0) % 360.0
 
-    # Confidence from energy concentrated within ±20° of the detected axis
-    axis_window_w = sum(
-        w for ang, _dist, w, _ in weighted_pts
-        if _ang_diff(ang, axis_deg_a) <= 22.0 or _ang_diff(ang, axis_deg_b) <= 22.0
-    )
-    conf_raw = axis_window_w / max(total_weight, 1e-6)
-    conf = max(0.0, min(1.0, (conf_raw - 0.18) / 0.62))
+    conf = max(0.0, min(1.0, best_score / 1.25))
     return int(round(refined)) % 360, round(conf, 3)
 
 

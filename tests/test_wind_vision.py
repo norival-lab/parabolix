@@ -155,6 +155,47 @@ def test_arrow_direction_8_ways_and_invert() -> None:
         assert _ang_diff(inv_deg, (target + 180) % 360) <= 18
 
 
+def _make_3d_delta_oval_circle(deg: int, w: int = 84, h: int = 65) -> QImage:
+    """Render a 16:9 stretched oval wind disc with bright HUD corners & 2-face 3D delta arrow."""
+    img = QImage(w, h, QImage.Format.Format_RGB32)
+    img.fill(QColor(235, 228, 195))
+    p = QPainter(img)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    cx, cy = w / 2.0, h / 2.0
+    p.setBrush(QColor(95, 130, 140))
+    p.setPen(QPen(QColor(25, 28, 30), 2.5))
+    p.drawEllipse(QPointF(cx, cy), w * 0.46, h * 0.46)
+    p.setBrush(QColor(66, 68, 66))
+    p.setPen(QPen(QColor(22, 24, 24), 2.5))
+    p.drawEllipse(QPointF(cx, cy), w * 0.38, h * 0.38)
+    p.save()
+    p.translate(cx, cy)
+    p.scale(w / 65.0, 1.0)
+    p.rotate(-deg)
+    r = h * 0.34
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QColor(150, 142, 138))
+    p.drawPolygon(QPolygonF([QPointF(r, 0), QPointF(-r * 0.78, -r * 0.58), QPointF(-r * 0.30, 0)]))
+    p.setBrush(QColor(220, 196, 152))
+    p.drawPolygon(QPolygonF([QPointF(r, 0), QPointF(-r * 0.30, 0), QPointF(-r * 0.78, r * 0.58)]))
+    p.restore()
+    p.end()
+    return img
+
+
+def test_arrow_direction_3d_delta_oval_with_hud_corners() -> None:
+    for target in (0, 45, 90, 135, 180, 225, 270, 315):
+        img = _make_3d_delta_oval_circle(target)
+        deg, conf = detect_wind_direction(img)
+        assert deg is not None, f"Failed to detect 3D delta {target}°"
+        assert conf > 0.25
+        assert _ang_diff(deg, target) <= 15, f"Expected {target}°, got {deg}°"
+
+        inv_deg, _ = detect_wind_direction(img, invert_180=True)
+        assert inv_deg is not None
+        assert _ang_diff(inv_deg, (target + 180) % 360) <= 15
+
+
 def test_decode_wind_logits_digit_only_and_bounds() -> None:
     d_idx = DIGIT_CLASS_INDICES
     # Valid sequences including repeated timesteps collapsed by CTC
