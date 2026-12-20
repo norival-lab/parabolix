@@ -80,10 +80,10 @@ class _DragGrip(QLabel):
         self._target = target_window
         self._drag_offset: Optional[QPoint] = None
         self.setCursor(Qt.CursorShape.OpenHandCursor)
-        self.setFixedWidth(18)
+        self.setFixedWidth(22)
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.setStyleSheet("color: #94a3b8; font-size: 13px; font-weight: 700;")
-        self.setToolTip("Arraste para mover · Duplo-clique para centralizar no topo")
+        self.setStyleSheet("color: #cbd5e1; font-size: 13px; font-weight: 700;")
+        self.setToolTip("Arraste para mover (ou clique em qualquer área vazia da barra) · Duplo-clique para centralizar no topo")
 
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
@@ -173,6 +173,8 @@ class HudBarWindow(QWidget):
         self._resizing_edge: str = ""
         self._resize_origin_global: Optional[QPoint] = None
         self._resize_origin_geom: Optional[QRect] = None
+        self._dragging_window: bool = False
+        self._drag_offset: Optional[QPoint] = None
         self._step_buttons: list[tuple[QPushButton, int]] = []
         self._action_buttons: list[QPushButton] = []
         self._drag_grips: list[_DragGrip] = []
@@ -633,18 +635,22 @@ class HudBarWindow(QWidget):
         x = self.settings_store.get("x")
         y = self.settings_store.get("y")
         if x is not None and y is not None:
-            screen = QApplication.primaryScreen()
-            if screen is not None:
+            ix = int(float(x))
+            iy = int(float(y))
+            probe = QRect(ix, iy, 60, 30)
+            for screen in QApplication.screens():
                 geo = screen.availableGeometry()
-                nx = int(_clamp(float(x), geo.left(), geo.right() - 80))
-                ny = int(_clamp(float(y), geo.top(), geo.bottom() - 40))
-                self.move(nx, ny)
-                return
+                if geo.intersects(probe):
+                    nx = int(_clamp(ix, geo.left(), geo.right() - 60))
+                    ny = int(_clamp(iy, geo.top(), geo.bottom() - 30))
+                    self.move(nx, ny)
+                    return
         self.recenter_top()
 
     def recenter_top(self) -> None:
-        screen = QApplication.primaryScreen()
-        self.adjustSize()
+        screen = QApplication.screenAt(self.frameGeometry().center()) or QApplication.primaryScreen()
+        if self.collapsed:
+            self.adjustSize()
         if screen is not None:
             geo = screen.availableGeometry()
             nx = geo.left() + (geo.width() - self.width()) // 2
@@ -955,7 +961,7 @@ class HudBarWindow(QWidget):
         for btn in self._action_buttons:
             btn.setFixedSize(act_sz, act_sz)
         for grip in self._drag_grips:
-            grip.setFixedWidth(max(14, round(18 * s)))
+            grip.setFixedWidth(max(16, round(22 * s)))
 
         if not self.collapsed:
             self._expanded_widget.updateGeometry()
@@ -1030,7 +1036,7 @@ class HudBarWindow(QWidget):
         return Qt.CursorShape.ArrowCursor
 
     def mousePressEvent(self, event) -> None:
-        if event.button() == Qt.MouseButton.LeftButton:
+        if event.button() == Qt.MouseButton.LeftButton and not self.click_through:
             edge = self._hit_test_edges(event.position().toPoint())
             if edge:
                 self._resizing_edge = edge
@@ -1038,9 +1044,20 @@ class HudBarWindow(QWidget):
                 self._resize_origin_geom = self.geometry()
                 event.accept()
                 return
+            self._dragging_window = True
+            self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            event.accept()
+            return
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event) -> None:
+        if self._dragging_window and self._drag_offset is not None:
+            self.move(event.globalPosition().toPoint() - self._drag_offset)
+            self.reposition_active_popover()
+            event.accept()
+            return
+
         if self._resizing_edge and self._resize_origin_global is not None and self._resize_origin_geom is not None:
             delta = event.globalPosition().toPoint() - self._resize_origin_global
             orig = self._resize_origin_geom
@@ -1080,6 +1097,14 @@ class HudBarWindow(QWidget):
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:
+        if self._dragging_window and event.button() == Qt.MouseButton.LeftButton:
+            self._dragging_window = False
+            self._drag_offset = None
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+            self.persist_position()
+            event.accept()
+            return
+
         if self._resizing_edge and event.button() == Qt.MouseButton.LeftButton:
             self._resizing_edge = ""
             self._resize_origin_global = None
