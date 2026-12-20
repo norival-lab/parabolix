@@ -6,7 +6,7 @@ import os
 import sys
 from typing import Optional
 
-from PySide6.QtCore import QPoint, QRect, Qt, QTimer, QUrl
+from PySide6.QtCore import QPoint, QRect, Qt, QTimer, QUrl, Slot
 from PySide6.QtGui import QAction, QColor, QDesktopServices, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
@@ -181,6 +181,7 @@ class HudBarWindow(QWidget):
         self._available_release: Optional[ReleaseInfo] = None
         self._check_worker: Optional[UpdateCheckWorker] = None
         self._download_worker: Optional[UpdateDownloadWorker] = None
+        self._check_interactive: bool = False
         self.click_through: bool = False
         self._hovered: bool = False
         self._active_popover_name: Optional[str] = None
@@ -806,10 +807,19 @@ class HudBarWindow(QWidget):
                 self.toggle_popover("calibration")
             self._calib_pop.set_update_ui_state("Verificando no GitHub...", busy=True)
 
+        self._check_interactive = interactive
         self._check_worker = UpdateCheckWorker(self.github_repo, __version__, self)
-        self._check_worker.checked.connect(lambda info, newer, msg: self._on_update_checked(info, newer, msg, interactive))
-        self._check_worker.failed.connect(lambda err: self._on_update_check_failed(err, interactive))
+        self._check_worker.checked.connect(self._handle_update_checked)
+        self._check_worker.failed.connect(self._handle_update_check_failed)
         self._check_worker.start()
+
+    @Slot(object, bool, str)
+    def _handle_update_checked(self, info: Optional[ReleaseInfo], is_newer: bool, msg: str) -> None:
+        self._on_update_checked(info, is_newer, msg, self._check_interactive)
+
+    @Slot(str)
+    def _handle_update_check_failed(self, err: str) -> None:
+        self._on_update_check_failed(err, self._check_interactive)
 
     def _on_update_checked(self, info: Optional[ReleaseInfo], is_newer: bool, msg: str, interactive: bool) -> None:
         if is_newer and info is not None:
@@ -848,10 +858,12 @@ class HudBarWindow(QWidget):
         self._download_worker.failed.connect(self._on_download_failed)
         self._download_worker.start()
 
+    @Slot(int)
     def _on_download_progress(self, pct: int) -> None:
         tag = self._available_release.tag_name if self._available_release else None
         self._calib_pop.set_update_ui_state(f"Baixando atualização... {pct}%", busy=True, update_tag=tag)
 
+    @Slot(str)
     def _on_update_ready(self, payload: str) -> None:
         mode, _, detail = payload.partition(":")
         if mode == "frozen":
@@ -870,6 +882,7 @@ class HudBarWindow(QWidget):
             self._set_update_badge(False)
             self._calib_pop.set_update_ui_state(detail or "Atualizado! Reinicie o Parabolix.", busy=False)
 
+    @Slot(str)
     def _on_download_failed(self, err: str) -> None:
         tag = self._available_release.tag_name if self._available_release else None
         self._calib_pop.set_update_ui_state(err, busy=False, update_tag=tag, is_error=True)
@@ -1194,6 +1207,9 @@ class HudBarWindow(QWidget):
         self.close_popovers()
         self._save_settings()
         self.persist_position()
+        for worker in (self._check_worker, self._download_worker):
+            if worker is not None and worker.isRunning():
+                worker.wait(800)
         if self._tray is not None:
             self._tray.hide()
         app = QApplication.instance()

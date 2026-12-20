@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
+import time
 import zipfile
 
 import pytest
@@ -15,6 +18,7 @@ from parabolix.updater import (
     merge_mobiles_for_update,
     parse_release_payload,
     parse_version,
+    prepare_and_launch_windows_swap,
     safe_extract_zip,
 )
 
@@ -143,8 +147,84 @@ def test_merge_mobiles_for_update_preserves_custom_profiles(tmp_path) -> None:
 def test_settings_store_reads_update_config_fallback(tmp_path) -> None:
     data_dir = tmp_path / "data"
     data_dir.mkdir()
+    fresh = SettingsStore(path=data_dir / "settings.json")
+    assert fresh.get("github_repo") == "norival-lab/parabolix"
+
+    (data_dir / "settings.json").write_text(json.dumps({"github_repo": ""}), encoding="utf-8")
     (data_dir / "update_config.json").write_text(
         json.dumps({"github_repo": "wardi/parabolix"}), encoding="utf-8"
     )
     cfg = SettingsStore(path=data_dir / "settings.json")
     assert cfg.get("github_repo") == "wardi/parabolix"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows-only PowerShell swap updater")
+def test_windows_swap_script_copies_into_accented_path(tmp_path) -> None:
+    app_dir = tmp_path / "Área de Teste" / "Parabolix"
+    staged_dir = tmp_path / "staged_pkg" / "Parabolix"
+    work_dir = tmp_path / "upd_work"
+
+    (app_dir / "data").mkdir(parents=True)
+    (staged_dir / "data").mkdir(parents=True)
+
+    (app_dir / "Parabolix.exe").write_bytes(b"old")
+    (app_dir / "data" / "settings.json").write_text(json.dumps({"mobile": "Boomer"}), encoding="utf-8")
+    (app_dir / "data" / "mobiles.json").write_text(
+        json.dumps(
+            {
+                "active_profile": "MeuServidor",
+                "profiles": {
+                    "Clássico": [{"name": "Armor", "gravity": 70.0, "wind_factor": 0.70}],
+                    "MeuServidor": [{"name": "Armor", "gravity": 80.0, "wind_factor": 0.85}],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    (staged_dir / "Parabolix.exe").write_bytes(b"new-v103")
+    (staged_dir / "data" / "mobiles.json").write_text(
+        json.dumps(
+            {
+                "active_profile": "Clássico",
+                "profiles": {
+                    "Clássico": [{"name": "Armor", "gravity": 72.69, "wind_factor": 0.75}],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    dummy = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.5)"])
+    try:
+        prepare_and_launch_windows_swap(
+            app_dir,
+            staged_dir,
+            dummy.pid,
+            relaunch=False,
+            work_dir=work_dir,
+        )
+        dummy.wait(timeout=5)
+    finally:
+        if dummy.poll() is None:
+            dummy.kill()
+
+    exe_path = app_dir / "Parabolix.exe"
+    deadline = time.time() + 10.0
+    while time.time() < deadline:
+        if exe_path.read_bytes() == b"new-v103":
+            break
+        time.sleep(0.2)
+
+    assert exe_path.read_bytes() == b"new-v103"
+    saved_settings = json.loads((app_dir / "data" / "settings.json").read_text(encoding="utf-8"))
+    assert saved_settings["mobile"] == "Boomer"
+
+    merged = json.loads((app_dir / "data" / "mobiles.json").read_text(encoding="utf-8"))
+    assert merged["active_profile"] == "MeuServidor"
+    assert merged["profiles"]["Clássico"][0]["gravity"] == pytest.approx(72.69)
+    assert merged["profiles"]["MeuServidor"][0]["gravity"] == pytest.approx(80.0)
+
+    log_path = work_dir / "update.log"
+    assert log_path.exists()
+    assert "Atualizacao finalizada" in log_path.read_text(encoding="utf-8")

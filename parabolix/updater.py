@@ -20,7 +20,7 @@ import zipfile
 from PySide6.QtCore import QThread, Signal
 
 
-DEFAULT_GITHUB_REPO = ""
+DEFAULT_GITHUB_REPO = "norival-lab/parabolix"
 REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 ALLOWED_DOWNLOAD_HOSTS = ("github.com", "githubusercontent.com")
 
@@ -150,6 +150,9 @@ def download_file(
     req = Request(url, headers={"User-Agent": "Parabolix-Updater"})
     try:
         with urlopen(req, timeout=timeout) as resp:
+            final_url = resp.geturl()
+            if final_url and not is_allowed_download_url(final_url):
+                raise RuntimeError("Redirecionamento de download não permitido (aceito apenas HTTPS do GitHub).")
             total = int(resp.headers.get("Content-Length", "0") or 0)
             downloaded = 0
             with dest.open("wb") as fh:
@@ -228,8 +231,18 @@ def merge_mobiles_for_update(current_mobiles_path: Path, incoming_mobiles_path: 
         pass
 
 
-def prepare_and_launch_windows_swap(app_dir: Path, staged_dir: Path, current_pid: int) -> Path:
-    """Preserve user data and launch detached batch updater that swaps files and relaunches."""
+def _ps_quote(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def prepare_and_launch_windows_swap(
+    app_dir: Path,
+    staged_dir: Path,
+    current_pid: int,
+    relaunch: bool = True,
+    work_dir: Optional[Path] = None,
+) -> Path:
+    """Preserve user data and launch a hidden PowerShell updater that swaps files and relaunches."""
     cur_data = app_dir / "data"
     staged_data = staged_dir / "data"
     staged_data.mkdir(parents=True, exist_ok=True)
@@ -244,45 +257,101 @@ def prepare_and_launch_windows_swap(app_dir: Path, staged_dir: Path, current_pid
 
     merge_mobiles_for_update(cur_data / "mobiles.json", staged_data / "mobiles.json")
 
-    update_root = Path(tempfile.gettempdir()) / "parabolix_update"
+    update_root = Path(work_dir) if work_dir is not None else (Path(tempfile.gettempdir()) / "parabolix_update")
     update_root.mkdir(parents=True, exist_ok=True)
-    bat_path = update_root / "apply_update.bat"
+    ps1_path = update_root / "apply_update.ps1"
 
-    app_str = str(app_dir.resolve())
-    staged_str = str(staged_dir.resolve())
-    exe_str = str((app_dir / "Parabolix.exe").resolve())
+    app_str = _ps_quote(str(app_dir.resolve()))
+    staged_str = _ps_quote(str(staged_dir.resolve()))
+    exe_str = _ps_quote(str((app_dir / "Parabolix.exe").resolve()))
+    relaunch_lit = "$true" if relaunch else "$false"
 
-    bat_content = f"""@echo off
-setlocal
-set "PID={int(current_pid)}"
-set "COUNT=0"
-:wait_loop
-tasklist /FI "PID eq %PID%" 2>NUL | find /I "%PID%" >NUL
-if "%ERRORLEVEL%"=="0" (
-    set /a COUNT+=1
-    if %COUNT% GEQ 15 goto do_copy
-    timeout /t 1 /nobreak >NUL
-    goto wait_loop
-)
-:do_copy
-robocopy "{staged_str}" "{app_str}" /E /IS /IT /R:5 /W:1 >NUL
-if exist "{exe_str}" (
-    start "" "{exe_str}"
-)
-exit /b 0
+    ps1_content = f"""$ErrorActionPreference = "Stop"
+$OldPid = {int(current_pid)}
+$StagedDir = {staged_str}
+$AppDir = {app_str}
+$ExePath = {exe_str}
+$Relaunch = {relaunch_lit}
+$LogPath = Join-Path $PSScriptRoot "update.log"
+
+function Write-Log([string]$Msg) {{
+    $ts = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+    Add-Content -Path $LogPath -Value "[$ts] $Msg" -Encoding UTF8
+}}
+
+try {{
+    Write-Log "Iniciando atualizacao. PID=$OldPid AppDir=$AppDir StagedDir=$StagedDir"
+    $deadline = (Get-Date).AddSeconds(20)
+    while ((Get-Date) -lt $deadline) {{
+        $proc = Get-Process -Id $OldPid -ErrorAction SilentlyContinue
+        if (-not $proc) {{ break }}
+        Start-Sleep -Milliseconds 400
+    }}
+    Start-Sleep -Milliseconds 300
+
+    $stagedResolved = (Resolve-Path -LiteralPath $StagedDir).Path
+    $items = Get-ChildItem -LiteralPath $stagedResolved -Recurse -Force
+    foreach ($item in $items) {{
+        $rel = $item.FullName.Substring($stagedResolved.Length).TrimStart('\\', '/')
+        $destPath = Join-Path $AppDir $rel
+        if ($item.PSIsContainer) {{
+            if (-not (Test-Path -LiteralPath $destPath)) {{
+                New-Item -ItemType Directory -LiteralPath $destPath -Force | Out-Null
+            }}
+        }} else {{
+            $destParent = Split-Path -Parent $destPath
+            if (-not (Test-Path -LiteralPath $destParent)) {{
+                New-Item -ItemType Directory -LiteralPath $destParent -Force | Out-Null
+            }}
+            $copied = $false
+            for ($attempt = 1; $attempt -le 6; $attempt++) {{
+                try {{
+                    Copy-Item -LiteralPath $item.FullName -Destination $destPath -Force
+                    $copied = $true
+                    break
+                }} catch {{
+                    Start-Sleep -Milliseconds 400
+                }}
+            }}
+            if (-not $copied) {{
+                throw "Falha ao copiar: $rel"
+            }}
+        }}
+    }}
+
+    Write-Log "Copia concluida com sucesso."
+    if ($Relaunch -and (Test-Path -LiteralPath $ExePath)) {{
+        Write-Log "Reabrindo $ExePath"
+        Start-Process -FilePath $ExePath -WorkingDirectory $AppDir
+    }}
+    Write-Log "Atualizacao finalizada."
+}} catch {{
+    Write-Log "ERRO: $($_.Exception.Message)"
+    exit 1
+}}
 """
-    bat_path.write_text(bat_content, encoding="utf-8")
+    # UTF-8 with BOM so Windows PowerShell 5.1 preserves Portuguese accented paths
+    ps1_path.write_text(ps1_content, encoding="utf-8-sig")
 
     creation_flags = 0
     if sys.platform == "win32":
-        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
 
     subprocess.Popen(
-        ["cmd.exe", "/c", str(bat_path)],
+        [
+            "powershell.exe",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-File",
+            str(ps1_path),
+        ],
         creationflags=creation_flags,
         close_fds=True,
     )
-    return bat_path
+    return ps1_path
 
 
 def update_from_git_source(repo_dir: Path) -> tuple[bool, str]:

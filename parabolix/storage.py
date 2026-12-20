@@ -57,7 +57,7 @@ DEFAULT_SETTINGS: dict = {
     "idle_opacity": 0.55,
     "collapsed": False,
     "include_30_in_matrix": False,
-    "github_repo": "",
+    "github_repo": "norival-lab/parabolix",
     "check_updates_on_start": True,
     "bar_width": None,
     "bar_scale": 1.0,
