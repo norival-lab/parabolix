@@ -31,6 +31,13 @@ class WindCompassWidget(QWidget):
             "Rodinha do mouse: ajusta força (±1, Shift ±5)."
         )
 
+    def set_compass_size(self, size: int) -> None:
+        clamped = max(30, min(64, int(size)))
+        if clamped != self._size:
+            self._size = clamped
+            self.setFixedSize(clamped, clamped)
+            self.update()
+
     def set_wind(self, strength: int, deg: int) -> None:
         deg_norm = int(round(deg)) % 360
         if self._wind_strength != strength or self._wind_deg != deg_norm:
@@ -113,34 +120,38 @@ class WindCompassWidget(QWidget):
             painter.drawLine(QPointF(x1, y1), QPointF(x2, y2))
 
         # Wind arrow
+        size = float(min(self.width(), self.height()))
+        stroke_w = max(1.6, size * 0.055)
+        head_len = max(5.5, size * 0.19)
+        head_wing = max(2.8, size * 0.095)
         arrow_color = QColor(100, 116, 139) if self._wind_strength <= 0 else QColor(250, 204, 21)
         painter.save()
         painter.translate(cx, cy)
         painter.rotate(-self._wind_deg)
 
-        shaft_pen = QPen(arrow_color, 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+        shaft_pen = QPen(arrow_color, stroke_w, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
         painter.setPen(shaft_pen)
-        painter.drawLine(QPointF(0.0, 0.0), QPointF(radius - 5.5, 0.0))
+        painter.drawLine(QPointF(0.0, 0.0), QPointF(radius - head_len * 0.65, 0.0))
 
         painter.setBrush(arrow_color)
         painter.setPen(Qt.PenStyle.NoPen)
         head = QPolygonF(
             [
                 QPointF(radius - 1.0, 0.0),
-                QPointF(radius - 8.5, -4.0),
-                QPointF(radius - 8.5, 4.0),
+                QPointF(radius - head_len, -head_wing),
+                QPointF(radius - head_len, head_wing),
             ]
         )
         painter.drawPolygon(head)
         painter.restore()
 
         # Center wind strength badge
-        badge_r = 9.5
+        badge_r = max(7.5, radius * 0.50)
         painter.setBrush(QColor(12, 18, 28, 240))
         painter.setPen(QPen(QColor(255, 255, 255, 45), 1.0))
         painter.drawEllipse(QPointF(cx, cy), badge_r, badge_r)
 
-        font = QFont("Consolas", 9)
+        font = QFont("Consolas", max(7, int(round(size * 0.22))))
         font.setBold(True)
         painter.setFont(font)
         painter.setPen(QColor(148, 163, 184) if self._wind_strength <= 0 else QColor(254, 240, 138))

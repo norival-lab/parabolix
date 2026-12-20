@@ -4,18 +4,26 @@ from __future__ import annotations
 
 from typing import Optional
 
-from PySide6.QtCore import QRectF, Qt
+from PySide6.QtCore import QRectF
 from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPen
-from PySide6.QtWidgets import QWidget
+from PySide6.QtWidgets import QSizePolicy, QWidget
 
 from parabolix.physics import MAX_POWER
 
 
 class PowerMeterWidget(QWidget):
-    def __init__(self, width: int = 116, height: int = 10, parent: QWidget | None = None) -> None:
+    def __init__(self, width: int = 96, height: int = 9, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._power: Optional[float] = 2.43
-        self.setFixedSize(width, height)
+        self.setMinimumWidth(width)
+        self.setFixedHeight(height)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+    def set_meter_scale(self, scale: float) -> None:
+        s = max(0.75, min(1.45, float(scale)))
+        self.setMinimumWidth(max(68, round(96 * s)))
+        self.setFixedHeight(max(7, round(9 * s)))
+        self.update()
 
     def set_power(self, power: Optional[float]) -> None:
         if self._power != power:

@@ -20,6 +20,7 @@ Totalmente externa e manual: não lê memória, não injeta código e não simul
 - **`F9`**: trava / destrava modo *click-through* (cliques atravessam a barra para o jogo).
 - **Rodinha do mouse** sobre Distância (`±0.5p`), Ângulo (`±1°`) e Vento (`±1`). Segure **`Shift`** para passos rápidos (`±1.0p`, `±5°`, `±5`).
 - **Arraste `⋮⋮`** para mover · **Duplo-clique em `⋮⋮`** para centralizar no topo.
+- **Redimensionamento livre:** arraste pelas **bordas laterais (`↔`)** para esticar/encurtar a largura (a barra `0–4` acompanha) ou pelas **bordas/cantos (`↕` / `⤡`)** para ajustar a escala proporcional (`75%–145%`). Também há slider de escala e botão **Tamanho padrão** em `⚙`.
 
 > Dica: jogos precisam rodar em **modo janela** ou **janela sem bordas** (*borderless*) para que janelas externas fiquem visíveis por cima.
 

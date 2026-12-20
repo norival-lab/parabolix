@@ -328,6 +328,8 @@ class CalibrationPopover(GlassPopover):
     opacity_changed = Signal(float)
     auto_opacity_toggled = Signal(bool)
     recenter_requested = Signal()
+    scale_changed = Signal(float)
+    reset_size_requested = Signal()
     github_repo_changed = Signal(str)
     check_update_requested = Signal()
     install_update_requested = Signal()
@@ -442,14 +444,30 @@ class CalibrationPopover(GlassPopover):
         self._chk_auto_op.toggled.connect(self.auto_opacity_toggled.emit)
         root.addWidget(self._chk_auto_op)
 
+        scale_row = QHBoxLayout()
+        scale_row.addWidget(QLabel("Escala:"))
+        self._scale_slider = QSlider(Qt.Orientation.Horizontal)
+        self._scale_slider.setRange(75, 145)
+        self._scale_slider.setValue(100)
+        self._scale_slider.valueChanged.connect(self._on_scale_slide)
+        self._scale_val = QLabel("100%")
+        self._scale_val.setStyleSheet("font-family: Consolas, monospace; min-width: 36px;")
+        scale_row.addWidget(self._scale_slider, 1)
+        scale_row.addWidget(self._scale_val)
+        root.addLayout(scale_row)
+
         foot_row = QHBoxLayout()
-        hint = QLabel("F8: mostrar/ocultar · F9: travar")
+        hint = QLabel("F8: ocultar · F9: travar")
         hint.setStyleSheet("color: #94a3b8; font-family: Consolas, monospace; font-size: 11px;")
-        btn_center = QPushButton("Centralizar topo")
+        btn_reset_size = QPushButton("Tamanho padrão")
+        btn_reset_size.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_reset_size.clicked.connect(self.reset_size_requested.emit)
+        btn_center = QPushButton("Centralizar")
         btn_center.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_center.clicked.connect(self.recenter_requested.emit)
         foot_row.addWidget(hint)
         foot_row.addStretch(1)
+        foot_row.addWidget(btn_reset_size)
         foot_row.addWidget(btn_center)
         root.addLayout(foot_row)
 
@@ -523,6 +541,7 @@ class CalibrationPopover(GlassPopover):
         hotkey_status: Optional[dict[str, bool]] = None,
         github_repo: str = "",
         check_updates_on_start: bool = True,
+        bar_scale: float = 1.0,
     ) -> None:
         self._current_mobile = mobile
         self._shot_ctx = shot_ctx
@@ -554,6 +573,12 @@ class CalibrationPopover(GlassPopover):
         self._chk_auto_op.blockSignals(True)
         self._chk_auto_op.setChecked(auto_opacity)
         self._chk_auto_op.blockSignals(False)
+
+        scale_pct = max(75, min(145, int(round(bar_scale * 100))))
+        self._scale_slider.blockSignals(True)
+        self._scale_slider.setValue(scale_pct)
+        self._scale_slider.blockSignals(False)
+        self._scale_val.setText(f"{scale_pct}%")
 
         if hotkey_status:
             f8 = "ok" if hotkey_status.get("F8") else "ocupado"
@@ -658,3 +683,7 @@ class CalibrationPopover(GlassPopover):
     def _on_opacity_slide(self, value: int) -> None:
         self._op_val.setText(f"{value}%")
         self.opacity_changed.emit(value / 100.0)
+
+    def _on_scale_slide(self, value: int) -> None:
+        self._scale_val.setText(f"{value}%")
+        self.scale_changed.emit(value / 100.0)

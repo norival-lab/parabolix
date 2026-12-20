@@ -6,7 +6,7 @@ import os
 import sys
 from typing import Optional
 
-from PySide6.QtCore import QPoint, Qt, QTimer, QUrl
+from PySide6.QtCore import QPoint, QRect, Qt, QTimer, QUrl
 from PySide6.QtGui import QAction, QColor, QDesktopServices, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QMenu,
     QPushButton,
+    QSizePolicy,
     QSystemTrayIcon,
     QVBoxLayout,
     QWidget,
@@ -39,7 +40,7 @@ from parabolix.storage import CLASS_ORDER, MobilesStore, SettingsStore, get_base
 from parabolix.ui.compass import WindCompassWidget
 from parabolix.ui.popovers import AnglesPopover, CalibrationPopover, MatrixPopover
 from parabolix.ui.power_meter import PowerMeterWidget
-from parabolix.ui.styles import APP_STYLESHEET
+from parabolix.ui.styles import build_hud_stylesheet
 from parabolix.updater import (
     ReleaseInfo,
     UpdateCheckWorker,
@@ -166,6 +167,15 @@ class HudBarWindow(QWidget):
         self.include_30: bool = bool(self.settings_store.get("include_30_in_matrix", False))
         self.github_repo: str = str(self.settings_store.get("github_repo", "")).strip()
         self.check_updates_on_start: bool = bool(self.settings_store.get("check_updates_on_start", True))
+        self.bar_scale: float = float(_clamp(float(self.settings_store.get("bar_scale", 1.0)), 0.75, 1.45))
+        raw_w = self.settings_store.get("bar_width")
+        self.bar_width: Optional[int] = int(raw_w) if raw_w is not None else None
+        self._resizing_edge: str = ""
+        self._resize_origin_global: Optional[QPoint] = None
+        self._resize_origin_geom: Optional[QRect] = None
+        self._step_buttons: list[tuple[QPushButton, int]] = []
+        self._action_buttons: list[QPushButton] = []
+        self._drag_grips: list[_DragGrip] = []
         self._available_release: Optional[ReleaseInfo] = None
         self._check_worker: Optional[UpdateCheckWorker] = None
         self._download_worker: Optional[UpdateDownloadWorker] = None
@@ -182,7 +192,8 @@ class HudBarWindow(QWidget):
             | Qt.WindowType.Tool
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.setStyleSheet(APP_STYLESHEET)
+        self.setMouseTracking(True)
+        self.setStyleSheet(build_hud_stylesheet(self.bar_scale))
 
         # Popovers
         self._angles_pop = AnglesPopover()
@@ -199,6 +210,8 @@ class HudBarWindow(QWidget):
         self._calib_pop.opacity_changed.connect(self._on_opacity_changed)
         self._calib_pop.auto_opacity_toggled.connect(self._on_auto_opacity_toggled)
         self._calib_pop.recenter_requested.connect(self.recenter_top)
+        self._calib_pop.scale_changed.connect(self._on_scale_slider_changed)
+        self._calib_pop.reset_size_requested.connect(self.reset_bar_size)
         self._calib_pop.github_repo_changed.connect(self._on_github_repo_changed)
         self._calib_pop.check_update_requested.connect(lambda: self.check_for_updates(interactive=True))
         self._calib_pop.install_update_requested.connect(self.install_available_update)
@@ -237,16 +250,19 @@ class HudBarWindow(QWidget):
 
     def _build_ui(self) -> None:
         outer = QHBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setContentsMargins(6, 4, 6, 4)
 
         # ---- Expanded Strip Widget ----
         self._expanded_widget = QWidget()
         self._expanded_widget.setFixedHeight(56)
-        row = QHBoxLayout(self._expanded_widget)
-        row.setContentsMargins(8, 6, 8, 6)
+        self._expanded_row = QHBoxLayout(self._expanded_widget)
+        row = self._expanded_row
+        row.setContentsMargins(6, 4, 6, 4)
         row.setSpacing(5)
 
-        row.addWidget(_DragGrip(self))
+        grip = _DragGrip(self)
+        self._drag_grips.append(grip)
+        row.addWidget(grip)
 
         self._mobile_combo = QComboBox()
         self._mobile_combo.setObjectName("mobileCombo")
@@ -262,48 +278,48 @@ class HudBarWindow(QWidget):
         row.addWidget(self._btn_dir)
 
         # Distance stepper
-        dist_box = _WheelStepper(
+        self._dist_box = _WheelStepper(
             self.step_distance,
             0.5,
             1.0,
             "Distância (partes, 8 = 1 tela).\nRodinha: ±0.5 · Shift+rodinha: ±1.0",
         )
-        dist_box.setFixedHeight(28)
-        dl = QHBoxLayout(dist_box)
+        self._dist_box.setFixedHeight(28)
+        dl = QHBoxLayout(self._dist_box)
         dl.setContentsMargins(3, 2, 3, 2)
         dl.setSpacing(2)
         d_minus = self._make_step_btn("−", lambda: self.step_distance(-0.5))
         self._dist_lbl = QLabel("8.0p")
         self._dist_lbl.setObjectName("monoValue")
-        self._dist_lbl.setStyleSheet("color: #bae6fd; min-width: 38px;")
+        self._dist_lbl.setStyleSheet("color: #bae6fd; min-width: 36px;")
         self._dist_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         d_plus = self._make_step_btn("+", lambda: self.step_distance(0.5))
         dl.addWidget(d_minus)
         dl.addWidget(self._dist_lbl)
         dl.addWidget(d_plus)
-        row.addWidget(dist_box)
+        row.addWidget(self._dist_box)
 
         # Angle stepper
-        ang_box = _WheelStepper(
+        self._ang_box = _WheelStepper(
             self.step_angle,
             1,
             5,
             "Ângulo (10°–80°).\nRodinha: ±1° · Shift+rodinha: ±5°",
         )
-        ang_box.setFixedHeight(28)
-        al = QHBoxLayout(ang_box)
+        self._ang_box.setFixedHeight(28)
+        al = QHBoxLayout(self._ang_box)
         al.setContentsMargins(3, 2, 3, 2)
         al.setSpacing(2)
         a_minus = self._make_step_btn("−", lambda: self.step_angle(-1))
         self._angle_lbl = QLabel("40°")
         self._angle_lbl.setObjectName("monoValue")
-        self._angle_lbl.setStyleSheet("color: #fde68a; min-width: 30px;")
+        self._angle_lbl.setStyleSheet("color: #fde68a; min-width: 28px;")
         self._angle_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         a_plus = self._make_step_btn("+", lambda: self.step_angle(1))
         al.addWidget(a_minus)
         al.addWidget(self._angle_lbl)
         al.addWidget(a_plus)
-        row.addWidget(ang_box)
+        row.addWidget(self._ang_box)
 
         # Wind compass + strength stepper + relative label
         self._compass = WindCompassWidget(size=40)
@@ -314,14 +330,14 @@ class HudBarWindow(QWidget):
         wind_col = QVBoxLayout()
         wind_col.setContentsMargins(0, 0, 0, 0)
         wind_col.setSpacing(2)
-        wind_box = _WheelStepper(
+        self._wind_box = _WheelStepper(
             self.step_wind,
             1,
             5,
             "Força do vento (0–26).\nRodinha: ±1 · Shift+rodinha: ±5",
         )
-        wind_box.setFixedHeight(24)
-        wl = QHBoxLayout(wind_box)
+        self._wind_box.setFixedHeight(24)
+        wl = QHBoxLayout(self._wind_box)
         wl.setContentsMargins(2, 1, 2, 1)
         wl.setSpacing(2)
         wl.addWidget(self._make_step_btn("−", lambda: self.step_wind(-1), size=19))
@@ -329,18 +345,18 @@ class HudBarWindow(QWidget):
         self._wind_rel_lbl = QLabel("contra")
         self._wind_rel_lbl.setObjectName("windLabel")
         self._wind_rel_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        wind_col.addWidget(wind_box)
+        wind_col.addWidget(self._wind_box)
         wind_col.addWidget(self._wind_rel_lbl)
         row.addLayout(wind_col)
 
         # Separator
-        sep = QFrame()
-        sep.setFrameShape(QFrame.Shape.VLine)
-        sep.setStyleSheet("color: rgba(255,255,255,40);")
-        sep.setFixedHeight(32)
-        row.addWidget(sep)
+        self._out_sep = QFrame()
+        self._out_sep.setFrameShape(QFrame.Shape.VLine)
+        self._out_sep.setStyleSheet("color: rgba(255,255,255,40);")
+        self._out_sep.setFixedHeight(32)
+        row.addWidget(self._out_sep)
 
-        # Output block
+        # Output block (expands horizontally when bar is widened)
         out_col = QVBoxLayout()
         out_col.setContentsMargins(0, 0, 0, 0)
         out_col.setSpacing(1)
@@ -354,12 +370,14 @@ class HudBarWindow(QWidget):
         self._pm_lbl.setObjectName("pmLabel")
         top_out.addWidget(self._power_lbl)
         top_out.addWidget(self._pm_lbl)
-        self._meter = PowerMeterWidget(width=102, height=9)
+        top_out.addStretch(1)
+        self._meter = PowerMeterWidget(width=96, height=9)
         out_col.addLayout(top_out)
         out_col.addWidget(self._meter)
         self._out_wrap = QWidget()
         self._out_wrap.setLayout(out_col)
-        row.addWidget(self._out_wrap)
+        self._out_wrap.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        row.addWidget(self._out_wrap, 1)
 
         # Action buttons
         self._btn_angles = self._make_action_btn("∠", "Tabela de ângulos (20°–80° + Mais seguro)", lambda: self.toggle_popover("angles"))
@@ -367,23 +385,26 @@ class HudBarWindow(QWidget):
         self._btn_update = self._make_action_btn("↻", "Verificar / instalar atualizações do GitHub", self._on_update_bar_clicked)
         self._btn_calib = self._make_action_btn("⚙", "Calibração, perfis e preferências", lambda: self.toggle_popover("calibration"))
         self._btn_collapse = self._make_action_btn("—", "Recolher para pílula compacta", self.toggle_collapse)
-        btn_close = QPushButton("×")
-        btn_close.setObjectName("closeBtn")
-        btn_close.setFixedSize(24, 24)
-        btn_close.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_close.setToolTip("Fechar Parabolix")
-        btn_close.clicked.connect(self.quit_app)
+        self._btn_close = QPushButton("×")
+        self._btn_close.setObjectName("closeBtn")
+        self._btn_close.setFixedSize(24, 24)
+        self._btn_close.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_close.setToolTip("Fechar Parabolix")
+        self._btn_close.clicked.connect(self.quit_app)
+        self._action_buttons.append(self._btn_close)
 
-        for b in (self._btn_angles, self._btn_matrix, self._btn_update, self._btn_calib, self._btn_collapse, btn_close):
+        for b in (self._btn_angles, self._btn_matrix, self._btn_update, self._btn_calib, self._btn_collapse, self._btn_close):
             row.addWidget(b)
 
         # ---- Collapsed Pill Widget ----
         self._pill_widget = QWidget()
-        self._pill_widget.setFixedHeight(36)
+        self._pill_widget.setFixedHeight(32)
         prow = QHBoxLayout(self._pill_widget)
-        prow.setContentsMargins(10, 4, 8, 4)
+        prow.setContentsMargins(6, 2, 4, 2)
         prow.setSpacing(8)
-        prow.addWidget(_DragGrip(self))
+        pill_grip = _DragGrip(self)
+        self._drag_grips.append(pill_grip)
+        prow.addWidget(pill_grip)
         self._pill_mobile = QLabel("Armor")
         self._pill_mobile.setStyleSheet("color: #bae6fd; font-weight: 700; font-size: 12px;")
         self._pill_angle = QLabel("40°")
@@ -410,6 +431,7 @@ class HudBarWindow(QWidget):
         btn.setFixedSize(size, size)
         btn.setCursor(Qt.CursorShape.PointingHandCursor)
         btn.clicked.connect(callback)
+        self._step_buttons.append((btn, size))
         return btn
 
     def _make_action_btn(self, text: str, tooltip: str, callback) -> QPushButton:
@@ -419,6 +441,7 @@ class HudBarWindow(QWidget):
         btn.setCursor(Qt.CursorShape.PointingHandCursor)
         btn.setToolTip(tooltip)
         btn.clicked.connect(callback)
+        self._action_buttons.append(btn)
         return btn
 
     def _populate_mobiles(self) -> None:
@@ -467,6 +490,8 @@ class HudBarWindow(QWidget):
         act_lock.triggered.connect(self.toggle_click_through)
         act_center = QAction("Centralizar no topo", self)
         act_center.triggered.connect(self.recenter_top)
+        act_reset = QAction("Tamanho padrão", self)
+        act_reset.triggered.connect(self.reset_bar_size)
         act_upd = QAction("Verificar atualizações", self)
         act_upd.triggered.connect(self._on_update_bar_clicked)
         act_quit = QAction("Sair", self)
@@ -474,6 +499,7 @@ class HudBarWindow(QWidget):
         menu.addAction(act_vis)
         menu.addAction(act_lock)
         menu.addAction(act_center)
+        menu.addAction(act_reset)
         menu.addAction(act_upd)
         menu.addSeparator()
         menu.addAction(act_quit)
@@ -573,6 +599,7 @@ class HudBarWindow(QWidget):
                 self.hotkey_status,
                 github_repo=self.github_repo,
                 check_updates_on_start=self.check_updates_on_start,
+                bar_scale=self.bar_scale,
             )
             self.reposition_active_popover()
 
@@ -592,6 +619,8 @@ class HudBarWindow(QWidget):
         self.settings_store.set("include_30_in_matrix", self.include_30)
         self.settings_store.set("github_repo", self.github_repo)
         self.settings_store.set("check_updates_on_start", self.check_updates_on_start)
+        self.settings_store.set("bar_width", self.bar_width)
+        self.settings_store.set("bar_scale", round(self.bar_scale, 3))
         self.settings_store.save()
 
     def persist_position(self) -> None:
@@ -890,15 +919,190 @@ class HudBarWindow(QWidget):
             py = int(_clamp(py, geo.top() + 4, geo.bottom() - pop.height() - 4))
         pop.move(px, py)
 
+    # ---- Free Resize & Proportional Scale ----
+    def apply_scale(
+        self,
+        scale: float,
+        preserve_width: bool = True,
+        target_width: Optional[int] = None,
+    ) -> None:
+        s = float(_clamp(scale, 0.75, 1.45))
+        self.bar_scale = s
+        self.setStyleSheet(build_hud_stylesheet(s))
+
+        bar_h = max(42, min(84, round(56 * s)))
+        ctrl_h = max(22, round(28 * s))
+        act_sz = max(19, round(24 * s))
+        compass_sz = max(30, min(58, round(40 * s)))
+        spacing = max(3, round(5 * s))
+
+        self._expanded_widget.setFixedHeight(bar_h)
+        self._expanded_row.setSpacing(spacing)
+        self._btn_dir.setFixedSize(ctrl_h, ctrl_h)
+        self._dist_box.setFixedHeight(ctrl_h)
+        self._ang_box.setFixedHeight(ctrl_h)
+        self._wind_box.setFixedHeight(max(19, round(24 * s)))
+        self._compass.set_compass_size(compass_sz)
+        self._meter.set_meter_scale(s)
+        self._out_sep.setFixedHeight(max(24, round(32 * s)))
+        self._dist_lbl.setStyleSheet(f"color: #bae6fd; min-width: {max(28, round(36 * s))}px;")
+        self._angle_lbl.setStyleSheet(f"color: #fde68a; min-width: {max(22, round(28 * s))}px;")
+        self._power_lbl.setMinimumWidth(max(36, round(46 * s)))
+
+        for btn, base_sz in self._step_buttons:
+            sz = max(16, round(base_sz * s))
+            btn.setFixedSize(sz, sz)
+        for btn in self._action_buttons:
+            btn.setFixedSize(act_sz, act_sz)
+        for grip in self._drag_grips:
+            grip.setFixedWidth(max(14, round(18 * s)))
+
+        if not self.collapsed:
+            self._expanded_widget.updateGeometry()
+            self.layout().activate()
+            min_w = self._expanded_widget.sizeHint().width() + 12
+            total_h = bar_h + 8
+            self.setMinimumSize(min_w, total_h)
+            self.setMaximumSize(1400, total_h)
+
+            if target_width is not None:
+                final_w = int(_clamp(target_width, min_w, 1400))
+                self.bar_width = final_w
+            elif preserve_width and self.bar_width is not None:
+                final_w = int(_clamp(self.bar_width, min_w, 1400))
+            else:
+                final_w = min_w
+            self.resize(final_w, total_h)
+            self.reposition_active_popover()
+            self.update()
+
+    def set_bar_width(self, width: int) -> None:
+        if self.collapsed:
+            self.bar_width = int(_clamp(width, 400, 1400))
+            self._schedule_save()
+            return
+        min_w = max(1, self.minimumWidth())
+        final_w = int(_clamp(width, min_w, 1400))
+        self.bar_width = final_w
+        self.resize(final_w, self.height())
+        self.reposition_active_popover()
+        self.update()
+        self._schedule_save()
+
+    def reset_bar_size(self) -> None:
+        self.bar_width = None
+        self.bar_scale = 1.0
+        self.apply_scale(1.0, preserve_width=False)
+        if self._active_popover_name == "calibration":
+            self.recalculate()
+        self._schedule_save()
+
+    def _on_scale_slider_changed(self, value: float) -> None:
+        self.apply_scale(value, preserve_width=True)
+        self._schedule_save()
+
+    def _hit_test_edges(self, pos: QPoint) -> str:
+        if self.collapsed or self.click_through:
+            return ""
+        margin = 7
+        w = self.width()
+        h = self.height()
+        edge = ""
+        if pos.y() <= margin:
+            edge += "t"
+        elif pos.y() >= h - margin:
+            edge += "b"
+        if pos.x() <= margin:
+            edge += "l"
+        elif pos.x() >= w - margin:
+            edge += "r"
+        return edge
+
+    def _cursor_for_edge(self, edge: str) -> Qt.CursorShape:
+        if edge in ("tl", "br"):
+            return Qt.CursorShape.SizeFDiagCursor
+        if edge in ("tr", "bl"):
+            return Qt.CursorShape.SizeBDiagCursor
+        if edge in ("l", "r"):
+            return Qt.CursorShape.SizeHorCursor
+        if edge in ("t", "b"):
+            return Qt.CursorShape.SizeVerCursor
+        return Qt.CursorShape.ArrowCursor
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            edge = self._hit_test_edges(event.position().toPoint())
+            if edge:
+                self._resizing_edge = edge
+                self._resize_origin_global = event.globalPosition().toPoint()
+                self._resize_origin_geom = self.geometry()
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._resizing_edge and self._resize_origin_global is not None and self._resize_origin_geom is not None:
+            delta = event.globalPosition().toPoint() - self._resize_origin_global
+            orig = self._resize_origin_geom
+            edge = self._resizing_edge
+
+            target_w: Optional[int] = None
+            new_scale = self.bar_scale
+
+            if "r" in edge:
+                target_w = orig.width() + delta.x()
+            elif "l" in edge:
+                target_w = orig.width() - delta.x()
+
+            if "b" in edge:
+                new_h = orig.height() + delta.y()
+                new_scale = float(_clamp((new_h - 8) / 56.0, 0.75, 1.45))
+            elif "t" in edge:
+                new_h = orig.height() - delta.y()
+                new_scale = float(_clamp((new_h - 8) / 56.0, 0.75, 1.45))
+
+            self.apply_scale(new_scale, preserve_width=True, target_width=target_w)
+
+            new_x = self.x()
+            new_y = self.y()
+            if "l" in edge:
+                new_x = orig.right() - self.width() + 1
+            if "t" in edge:
+                new_y = orig.bottom() - self.height() + 1
+            if new_x != self.x() or new_y != self.y():
+                self.move(new_x, new_y)
+                self.reposition_active_popover()
+            event.accept()
+            return
+
+        edge = self._hit_test_edges(event.position().toPoint())
+        self.setCursor(self._cursor_for_edge(edge))
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if self._resizing_edge and event.button() == Qt.MouseButton.LeftButton:
+            self._resizing_edge = ""
+            self._resize_origin_global = None
+            self._resize_origin_geom = None
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+            self._save_settings()
+            self.persist_position()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
     def _apply_collapse_state(self) -> None:
         if self.collapsed:
             self.close_popovers()
+            self.setMinimumSize(0, 0)
+            self.setMaximumSize(16777215, 16777215)
             self._expanded_widget.hide()
             self._pill_widget.show()
+            self.adjustSize()
         else:
             self._pill_widget.hide()
             self._expanded_widget.show()
-        self.adjustSize()
+            self.apply_scale(self.bar_scale, preserve_width=True)
 
     def toggle_collapse(self) -> None:
         self.collapsed = not self.collapsed
@@ -952,6 +1156,14 @@ class HudBarWindow(QWidget):
         border_color = QColor(251, 191, 36, 200) if self.click_through else QColor(148, 186, 232, 95)
         painter.setPen(QPen(border_color, 1.4))
         painter.drawRoundedRect(rect, radius, radius)
+        # Subtle resize cue in bottom-right corner when expanded & unlocked
+        if not self.collapsed and not self.click_through:
+            grip_pen = QPen(QColor(148, 186, 232, 110), 1.3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+            painter.setPen(grip_pen)
+            r = self.width() - 6
+            b = self.height() - 6
+            painter.drawLine(r - 6, b, r, b - 6)
+            painter.drawLine(r - 2, b, r, b - 2)
 
     def quit_app(self) -> None:
         self.close_popovers()

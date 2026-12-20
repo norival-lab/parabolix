@@ -59,6 +59,8 @@ DEFAULT_SETTINGS: dict = {
     "include_30_in_matrix": False,
     "github_repo": "",
     "check_updates_on_start": True,
+    "bar_width": None,
+    "bar_scale": 1.0,
 }
 
 
