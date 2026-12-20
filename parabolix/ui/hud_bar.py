@@ -50,10 +50,9 @@ from parabolix.updater import (
 )
 from parabolix.win_overlay import set_click_through
 from parabolix.wind_vision import (
-    WindTemplateStore,
+    WindNumberOcr,
     WindVisionTracker,
     capture_roi_image,
-    learn_wind_number,
 )
 
 
@@ -185,7 +184,7 @@ class HudBarWindow(QWidget):
         )
         self.wind_auto_read: bool = bool(self.settings_store.get("wind_auto_read", False))
         self.wind_invert_180: bool = bool(self.settings_store.get("wind_invert_180", False))
-        self.wind_templates = WindTemplateStore()
+        self.wind_ocr = WindNumberOcr()
         self.wind_tracker = WindVisionTracker()
         self._roi_selector: Optional[RoiSelectorOverlay] = None
         self._resizing_edge: str = ""
@@ -242,10 +241,8 @@ class HudBarWindow(QWidget):
         self._vision_pop = VisionPopover()
         self._vision_pop.select_roi_requested.connect(self.start_roi_selection)
         self._vision_pop.read_now_requested.connect(self.read_wind_now)
-        self._vision_pop.learn_current_requested.connect(self.learn_current_wind_number)
         self._vision_pop.auto_toggled.connect(self.set_wind_auto_read)
         self._vision_pop.invert_180_toggled.connect(self._on_wind_invert_180_toggled)
-        self._vision_pop.clear_templates_requested.connect(self._on_clear_wind_templates)
 
         self._popovers: dict[str, QWidget] = {
             "angles": self._angles_pop,
@@ -655,10 +652,8 @@ class HudBarWindow(QWidget):
                 self.wind_roi,
                 self.wind_auto_read,
                 self.wind_invert_180,
-                self.wind_templates.learned_digits(),
                 self.wind_tracker.last_image,
                 self.wind_tracker.last_reading,
-                self.wind_strength,
             )
             self.reposition_active_popover()
 
@@ -827,16 +822,11 @@ class HudBarWindow(QWidget):
         self.wind_tracker.last_applied_signature = ""
         if self.wind_tracker.last_image is not None:
             self.wind_tracker.analyze_image(
-                self.wind_tracker.last_image, self.wind_templates, invert_180=self.wind_invert_180, instant=True
+                self.wind_tracker.last_image, self.wind_ocr, invert_180=self.wind_invert_180, instant=True
             )
         if self._active_popover_name == "vision":
             self.recalculate()
         self._schedule_save()
-
-    def _on_clear_wind_templates(self) -> None:
-        self.wind_templates.clear()
-        if self._active_popover_name == "vision":
-            self.recalculate()
 
     def start_roi_selection(self) -> None:
         self.close_popovers()
@@ -892,7 +882,7 @@ class HudBarWindow(QWidget):
         if img is None:
             return
         reading, should_apply = self.wind_tracker.analyze_image(
-            img, self.wind_templates, invert_180=self.wind_invert_180, instant=True
+            img, self.wind_ocr, invert_180=self.wind_invert_180, instant=True
         )
         if should_apply:
             self._apply_vision_reading(reading)
@@ -907,7 +897,7 @@ class HudBarWindow(QWidget):
         if img is None:
             return
         reading, should_apply = self.wind_tracker.analyze_image(
-            img, self.wind_templates, invert_180=self.wind_invert_180, instant=False
+            img, self.wind_ocr, invert_180=self.wind_invert_180, instant=False
         )
         if should_apply:
             self._apply_vision_reading(reading)
@@ -916,22 +906,9 @@ class HudBarWindow(QWidget):
                 self.wind_roi,
                 self.wind_auto_read,
                 self.wind_invert_180,
-                self.wind_templates.learned_digits(),
                 self.wind_tracker.last_image,
                 self.wind_tracker.last_reading,
-                self.wind_strength,
             )
-
-    def learn_current_wind_number(self) -> None:
-        img = self.wind_tracker.last_image
-        if img is None:
-            return
-        if learn_wind_number(img, self.wind_strength, self.wind_templates):
-            self.wind_tracker.analyze_image(
-                img, self.wind_templates, invert_180=self.wind_invert_180, instant=True
-            )
-        if self._active_popover_name == "vision":
-            self.recalculate()
 
     # ---- GitHub Auto-Update ----
     def _set_update_badge(self, available: bool, tag: Optional[str] = None) -> None:

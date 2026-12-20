@@ -1,13 +1,14 @@
-"""Lightweight in-memory wind circle vision (arrow direction + 0-9 template bank)."""
+"""Lightweight in-memory wind circle vision (arrow direction + automatic ONNX digit OCR)."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-import json
 import math
 from pathlib import Path
+import sys
 from typing import Optional
 
+import numpy as np
 from PySide6.QtCore import QPoint, Qt
 from PySide6.QtGui import QGuiApplication, QImage
 
@@ -15,10 +16,8 @@ from parabolix.storage import get_base_dir
 
 
 NORM_SIZE = 64
-PATCH_W = 14
-PATCH_H = 20
-MAX_TEMPLATES_PER_DIGIT = 4
-DEDUP_NCC_THRESHOLD = 0.96
+DIGIT_CLASS_INDICES = (6749, 4410, 78, 7721, 5806, 6977, 5961, 409, 6979, 2879)
+DEFAULT_OCR_MIN_CONF = 0.45
 
 
 @dataclass(slots=True)
@@ -29,6 +28,7 @@ class WindReading:
     angle_conf: float
     is_black_screen: bool = False
     signature: str = ""
+    ocr_error: str = ""
 
 
 def capture_roi_image(roi: tuple[int, int, int, int]) -> Optional[QImage]:
@@ -220,318 +220,152 @@ def detect_wind_direction(img: QImage, invert_180: bool = False) -> tuple[Option
     return int(round(refined)) % 360, round(conf, 3)
 
 
-def _normalize_vector(vals: list[float]) -> list[float]:
-    n = len(vals)
-    if n == 0:
-        return []
-    mean = sum(vals) / n
-    var = sum((v - mean) ** 2 for v in vals) / n
-    std = math.sqrt(var)
-    if std < 1e-6:
-        return [0.0] * n
-    return [(v - mean) / std for v in vals]
+def resolve_ocr_model_path(custom_path: Optional[Path] = None) -> Optional[Path]:
+    """Locate the bundled wind_ocr.onnx model file."""
+    candidates: list[Path] = []
+    if custom_path is not None:
+        candidates.append(Path(custom_path))
+    candidates.append(get_base_dir() / "data" / "models" / "wind_ocr.onnx")
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "data" / "models" / "wind_ocr.onnx")
+    for path in candidates:
+        if path.is_file():
+            return path
+    return None
 
 
-def ncc_score(a: list[float], b: list[float]) -> float:
-    """Normalized cross-correlation between two zero-mean unit-variance vectors."""
-    if len(a) != len(b) or not a:
-        return 0.0
-    return sum(x * y for x, y in zip(a, b)) / len(a)
+def _qimage_to_rgb_array(img: QImage) -> np.ndarray:
+    rgba = img.convertToFormat(QImage.Format.Format_RGBA8888)
+    w, h = rgba.width(), rgba.height()
+    bpl = rgba.bytesPerLine()
+    buf = np.frombuffer(rgba.constBits(), dtype=np.uint8).reshape((h, bpl))
+    return buf[:, : w * 4].reshape((h, w, 4))[:, :, :3].copy()
 
 
-def _resample_patch(grid: list[list[float]], x0: int, y0: int, x1: int, y1: int) -> list[float]:
-    """Bilinearly resample grid[y0:y1+1][x0:x1+1] to PATCH_W x PATCH_H and normalize."""
-    src_w = max(1, x1 - x0 + 1)
-    src_h = max(1, y1 - y0 + 1)
-    gh = len(grid)
-    gw = len(grid[0]) if gh else 1
-    out: list[float] = []
-
-    for py in range(PATCH_H):
-        sy = y0 + (py + 0.5) * src_h / PATCH_H - 0.5
-        sy = max(0.0, min(float(gh - 1), sy))
-        iy0 = int(math.floor(sy))
-        iy1 = min(gh - 1, iy0 + 1)
-        fy = sy - iy0
-        for px in range(PATCH_W):
-            sx = x0 + (px + 0.5) * src_w / PATCH_W - 0.5
-            sx = max(0.0, min(float(gw - 1), sx))
-            ix0 = int(math.floor(sx))
-            ix1 = min(gw - 1, ix0 + 1)
-            fx = sx - ix0
-            top = grid[iy0][ix0] * (1.0 - fx) + grid[iy0][ix1] * fx
-            bot = grid[iy1][ix0] * (1.0 - fx) + grid[iy1][ix1] * fx
-            out.append(top * (1.0 - fy) + bot * fy)
-
-    return _normalize_vector(out)
-
-
-def _build_digit_grid(img: QImage) -> list[list[float]]:
-    """Crop circularly-masked center of normalized 64x64 wind circle and stretch contrast."""
-    norm = _normalize_image(img)
-    cx = (NORM_SIZE - 1) / 2.0
-    cy = (NORM_SIZE - 1) / 2.0
-    x_start, x_end = 10, 54
-    y_start, y_end = 18, 46
-    raw: list[list[Optional[float]]] = []
-    vals: list[float] = []
-
-    for y in range(y_start, y_end):
-        row: list[Optional[float]] = []
-        for x in range(x_start, x_end):
-            if math.hypot(x - cx, y - cy) > 22.0:
-                row.append(None)
-                continue
-            c = norm.pixelColor(x, y)
-            r, g, b = c.red(), c.green(), c.blue()
-            lum = 0.299 * r + 0.587 * g + 0.114 * b
-            # Gently dampen saturated warm-gold arrow glow so neutral/metallic digits stand out
-            warm = max(0.0, float(r - b))
-            val = lum - warm * 0.35
-            row.append(val)
-            vals.append(val)
-        raw.append(row)
-
-    if not vals:
-        return [[0.0]]
-    vals_sorted = sorted(vals)
-    lo = vals_sorted[int(len(vals_sorted) * 0.20)]
-    hi = vals_sorted[int(len(vals_sorted) * 0.97)]
-    span = max(20.0, hi - lo)
-    return [
-        [0.0 if v is None else max(0.0, min(1.0, (v - lo) / span)) for v in row]
-        for row in raw
-    ]
+def _preprocess_for_ocr(img: QImage) -> np.ndarray:
+    """Warm-dampened percentile-stretched grayscale tensor (1, 1, 64, W) in [0, 1]."""
+    rgb = _qimage_to_rgb_array(img).astype(np.float32)
+    h, w, _ = rgb.shape
+    y0, y1 = int(h * 0.27), int(h * 0.73)
+    x0, x1 = int(w * 0.16), int(w * 0.84)
+    crop = rgb[y0:y1, x0:x1]
+    r_ch, g_ch, b_ch = crop[:, :, 0], crop[:, :, 1], crop[:, :, 2]
+    val = (0.299 * r_ch + 0.587 * g_ch + 0.114 * b_ch) - 0.35 * np.maximum(0.0, r_ch - b_ch)
+    lo = float(np.percentile(val, 20))
+    hi = float(np.percentile(val, 97))
+    g8 = np.ascontiguousarray(
+        (np.clip((val - lo) / max(20.0, hi - lo), 0.0, 1.0) * 255.0).astype(np.uint8)
+    )
+    ch, cw = g8.shape
+    # Keep g8 alive until scaled pixels are copied out
+    qgray = QImage(g8.data, cw, ch, cw, QImage.Format.Format_Grayscale8)
+    target_w = max(1, int(cw * (64.0 / ch)))
+    scaled = qgray.scaled(
+        target_w,
+        64,
+        Qt.AspectRatioMode.IgnoreAspectRatio,
+        Qt.TransformationMode.SmoothTransformation,
+    )
+    sbpl = scaled.bytesPerLine()
+    sbuf = np.frombuffer(scaled.constBits(), dtype=np.uint8).reshape((64, sbpl))[:, :target_w]
+    arr = sbuf.astype(np.float32) / 255.0
+    return arr[np.newaxis, np.newaxis, :, :]
 
 
-def _tight_bbox(grid: list[list[float]], x0: int, x1: int, thresh: float = 0.42) -> Optional[tuple[int, int, int, int]]:
-    gh = len(grid)
-    min_x, max_x = x1, x0
-    min_y, max_y = gh - 1, 0
-    found = False
-    for y in range(gh):
-        row = grid[y]
-        for x in range(x0, x1 + 1):
-            if row[x] >= thresh:
-                found = True
-                if x < min_x:
-                    min_x = x
-                if x > max_x:
-                    max_x = x
-                if y < min_y:
-                    min_y = y
-                if y > max_y:
-                    max_y = y
-    if not found or (max_x - min_x) < 1 or (max_y - min_y) < 4:
-        return None
-    return min_x, min_y, max_x, max_y
-
-
-def _find_split_column(grid: list[list[float]], col_l: int, col_r: int) -> tuple[int, float]:
-    """Find best horizontal split valley in middle 44% of [col_l, col_r]."""
-    gh = len(grid)
-    col_sums = [sum(grid[y][x] for y in range(gh)) for x in range(col_l, col_r + 1)]
-    span = col_r - col_l + 1
-    s_lo = max(2, int(span * 0.28))
-    s_hi = min(span - 3, int(span * 0.72))
-    if s_lo > s_hi:
-        return (col_l + col_r) // 2, 1.0
-    best_idx = s_lo
-    best_val = col_sums[s_lo]
-    for i in range(s_lo, s_hi + 1):
-        if col_sums[i] < best_val:
-            best_val = col_sums[i]
-            best_idx = i
-    peak = max(col_sums) if col_sums else 1.0
-    valley_ratio = (best_val / peak) if peak > 1e-6 else 1.0
-    return col_l + best_idx, valley_ratio
-
-
-def extract_digit_patches(
-    img: QImage,
-    expected_count: Optional[int] = None,
-) -> list[list[float]]:
-    """Extract 1 or 2 normalized 14x20 digit vectors from the wind circle center."""
-    if is_image_blank_or_black(img):
-        return []
-    grid = _build_digit_grid(img)
-    gw = len(grid[0])
-    bbox = _tight_bbox(grid, 0, gw - 1, thresh=0.45)
-    if bbox is None:
-        return []
-    col_l, row_t, col_r, row_b = bbox
-    w = col_r - col_l + 1
-    h = row_b - row_t + 1
-
-    split_col, valley_ratio = _find_split_column(grid, col_l, col_r)
-    if expected_count == 1:
-        use_two = False
-    elif expected_count == 2:
-        use_two = True
-    else:
-        use_two = w >= 17 and (valley_ratio < 0.55 or (w / max(1, h)) > 0.78)
-
-    if not use_two:
-        return [_resample_patch(grid, col_l, row_t, col_r, row_b)]
-
-    left_box = _tight_bbox(grid, col_l, max(col_l, split_col - 1), thresh=0.42) or (col_l, row_t, max(col_l, split_col - 1), row_b)
-    right_box = _tight_bbox(grid, min(col_r, split_col + 1), col_r, thresh=0.42) or (min(col_r, split_col + 1), row_t, col_r, row_b)
-    return [
-        _resample_patch(grid, *left_box),
-        _resample_patch(grid, *right_box),
-    ]
-
-
-class WindTemplateStore:
-    """Lightweight JSON store of normalized 14x20 digit templates (0-9)."""
-
-    def __init__(self, path: Optional[Path] = None) -> None:
-        self.path = Path(path) if path is not None else get_base_dir() / "data" / "wind_templates.json"
-        self.digits: dict[str, list[list[float]]] = {}
-        self.load()
-
-    def load(self) -> None:
-        if not self.path.exists():
-            self.digits = {}
-            return
-        try:
-            raw = json.loads(self.path.read_text(encoding="utf-8-sig"))
-            d_raw = raw.get("digits", {})
-            parsed: dict[str, list[list[float]]] = {}
-            if isinstance(d_raw, dict):
-                for key, samples in d_raw.items():
-                    if key in "0123456789" and isinstance(samples, list):
-                        valid = [
-                            [float(v) for v in vec]
-                            for vec in samples
-                            if isinstance(vec, list) and len(vec) == PATCH_W * PATCH_H
-                        ]
-                        if valid:
-                            parsed[key] = valid[:MAX_TEMPLATES_PER_DIGIT]
-            self.digits = parsed
-        except Exception:
-            self.digits = {}
-
-    def save(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
-            "digits": {
-                k: [[round(v, 4) for v in vec] for vec in samples]
-                for k, samples in sorted(self.digits.items())
-            }
-        }
-        self.path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-
-    def learned_digits(self) -> set[str]:
-        return {k for k, samples in self.digits.items() if samples}
-
-    def add_sample(self, digit: str, vec: list[float]) -> bool:
-        if digit not in "0123456789" or len(vec) != PATCH_W * PATCH_H:
-            return False
-        bucket = self.digits.setdefault(digit, [])
-        for existing in bucket:
-            if ncc_score(existing, vec) >= DEDUP_NCC_THRESHOLD:
-                return False
-        bucket.append(vec)
-        if len(bucket) > MAX_TEMPLATES_PER_DIGIT:
-            bucket.pop(0)
-        return True
-
-    def clear(self) -> None:
-        self.digits = {}
-        self.save()
-
-
-def _match_patch(vec: list[float], store: WindTemplateStore, allowed: Optional[set[str]] = None) -> tuple[Optional[str], float]:
-    best_digit: Optional[str] = None
-    best_score = -1.0
-    for digit, samples in store.digits.items():
-        if allowed is not None and digit not in allowed:
-            continue
-        for tpl in samples:
-            score = ncc_score(vec, tpl)
-            if score > best_score:
-                best_score = score
-                best_digit = digit
-    return best_digit, max(0.0, best_score)
-
-
-def recognize_wind_number(
-    img: QImage,
-    store: WindTemplateStore,
-    min_conf: float = 0.70,
+def decode_wind_logits(
+    logits: np.ndarray,
+    min_conf: float = DEFAULT_OCR_MIN_CONF,
 ) -> tuple[Optional[int], float]:
-    """Recognize GunBound wind strength (0-26) using learned 0-9 templates."""
-    if not store.learned_digits() or is_image_blank_or_black(img):
+    """Decode CTC logits (T, 1, 8210) restricting non-blank peaks to digits 0-9 (0..26)."""
+    if logits.ndim == 3:
+        seq = logits[:, 0, :]
+    elif logits.ndim == 2:
+        seq = logits
+    else:
         return None, 0.0
 
-    best_val: Optional[int] = None
-    best_conf = 0.0
+    if seq.shape[0] == 0 or seq.shape[1] <= max(DIGIT_CLASS_INDICES):
+        return None, 0.0
 
-    # Candidate 1: single digit (0-9)
-    patches_1 = extract_digit_patches(img, expected_count=1)
-    if len(patches_1) == 1:
-        d1, s1 = _match_patch(patches_1[0], store)
-        if d1 is not None and s1 > best_conf:
-            best_conf = s1
-            best_val = int(d1)
+    shifted = seq - np.max(seq, axis=1, keepdims=True)
+    exps = np.exp(shifted)
+    probs = exps / np.maximum(np.sum(exps, axis=1, keepdims=True), 1e-9)
+    top_ids = np.argmax(seq, axis=1)
 
-    # Candidate 2: two digits (10-26) when wide enough
-    grid = _build_digit_grid(img)
-    bbox = _tight_bbox(grid, 0, len(grid[0]) - 1, thresh=0.45)
-    if bbox is not None:
-        w = bbox[2] - bbox[0] + 1
-        if w >= 14:
-            patches_2 = extract_digit_patches(img, expected_count=2)
-            if len(patches_2) == 2:
-                tens, st = _match_patch(patches_2[0], store, allowed={"0", "1", "2"})
-                if tens is not None:
-                    allowed_ones = {"0", "1", "2", "3", "4", "5", "6"} if tens == "2" else set("0123456789")
-                    ones, so = _match_patch(patches_2[1], store, allowed=allowed_ones)
-                    if ones is not None:
-                        conf_2 = min(st, so)
-                        # Give a tiny edge to 2-digit splits when clearly wide
-                        eff_2 = conf_2 + (0.04 if w >= 19 else 0.0)
-                        eff_1 = best_conf
-                        if eff_2 > eff_1:
-                            best_val = int(tens) * 10 + int(ones)
-                            best_conf = conf_2
+    digits: list[str] = []
+    confs: list[float] = []
+    prev_id = 0
+    for t, tid in enumerate(top_ids):
+        tid_int = int(tid)
+        if tid_int != 0 and tid_int != prev_id:
+            d_probs = probs[t, list(DIGIT_CLASS_INDICES)]
+            best_d = int(np.argmax(d_probs))
+            d_sum = float(np.sum(d_probs))
+            rel_conf = float(d_probs[best_d] / max(d_sum, 1e-9))
+            digits.append(str(best_d))
+            confs.append(rel_conf)
+        prev_id = tid_int
 
-    if best_val is not None and best_conf >= min_conf:
-        return best_val, round(best_conf, 3)
-    return None, round(best_conf, 3)
+    if not digits or len(digits) > 2:
+        return None, 0.0
+
+    val = int("".join(digits))
+    if not (0 <= val <= 26):
+        return None, 0.0
+
+    conf = float(min(confs))
+    if conf < min_conf:
+        return None, 0.0
+    return val, round(conf, 3)
 
 
-def learn_wind_number(img: QImage, true_value: int, store: WindTemplateStore) -> bool:
-    """Learn digit templates for true_value (0-26) from the current RAM wind capture.
+class WindNumberOcr:
+    """Lazy-loaded in-memory ONNX OCR engine restricted to GunBound wind values (0-26)."""
 
-    Automatically detects zero-padded 2-digit HUDs ('00'-'09') when true_value < 10.
-    """
-    if true_value < 0 or true_value > 26 or is_image_blank_or_black(img):
-        return False
+    def __init__(self, model_path: Optional[Path] = None) -> None:
+        self.model_path = Path(model_path) if model_path is not None else None
+        self._session = None
+        self._input_name: str = ""
+        self.last_error: Optional[str] = None
 
-    if true_value < 10:
-        grid = _build_digit_grid(img)
-        bbox = _tight_bbox(grid, 0, len(grid[0]) - 1, thresh=0.45)
-        use_zero_pad = False
-        if bbox is not None:
-            col_l, row_t, col_r, row_b = bbox
-            w = col_r - col_l + 1
-            h = row_b - row_t + 1
-            _, valley_ratio = _find_split_column(grid, col_l, col_r)
-            if w >= 17 and (valley_ratio < 0.55 or (w / max(1, h)) > 0.78):
-                use_zero_pad = True
-        text = f"{int(true_value):02d}" if use_zero_pad else str(int(true_value))
-    else:
-        text = str(int(true_value))
+    def _ensure_session(self) -> bool:
+        if self._session is not None:
+            return True
+        path = resolve_ocr_model_path(self.model_path)
+        if path is None:
+            self.last_error = "Modelo wind_ocr.onnx não encontrado."
+            return False
+        try:
+            # Import onnxruntime lazily AFTER PySide6.QtCore is loaded (avoids Windows DLL error)
+            import onnxruntime as ort
 
-    patches = extract_digit_patches(img, expected_count=len(text))
-    if len(patches) != len(text):
-        return False
-    for digit, vec in zip(text, patches):
-        store.add_sample(digit, vec)
-    store.save()
-    return True
+            ort.set_default_logger_severity(3)
+            self._session = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+            self._input_name = self._session.get_inputs()[0].name
+            self.last_error = None
+            return True
+        except Exception as exc:
+            self.last_error = f"Falha ao iniciar OCR: {exc}"
+            return False
+
+    def recognize(
+        self,
+        img: QImage,
+        min_conf: float = DEFAULT_OCR_MIN_CONF,
+    ) -> tuple[Optional[int], float]:
+        """Recognize wind strength (0-26) directly from a QImage in RAM."""
+        if is_image_blank_or_black(img) or img.width() < 12 or img.height() < 12:
+            return None, 0.0
+        if not self._ensure_session() or self._session is None:
+            return None, 0.0
+        try:
+            inp = _preprocess_for_ocr(img)
+            out = self._session.run(None, {self._input_name: inp})[0]
+            return decode_wind_logits(out, min_conf=min_conf)
+        except Exception as exc:
+            self.last_error = f"Erro no OCR: {exc}"
+            return None, 0.0
 
 
 def compute_frame_signature(img: QImage) -> str:
@@ -585,7 +419,7 @@ class WindVisionTracker:
     def analyze_image(
         self,
         img: QImage,
-        store: WindTemplateStore,
+        ocr: Optional[WindNumberOcr] = None,
         invert_180: bool = False,
         instant: bool = False,
     ) -> tuple[WindReading, bool]:
@@ -598,7 +432,8 @@ class WindVisionTracker:
 
         sig = compute_frame_signature(img)
         angle, angle_conf = detect_wind_direction(img, invert_180=invert_180)
-        strength, strength_conf = recognize_wind_number(img, store)
+        strength, strength_conf = ocr.recognize(img) if ocr is not None else (None, 0.0)
+        ocr_err = (ocr.last_error or "") if ocr is not None else ""
         reading = WindReading(
             strength=strength,
             strength_conf=strength_conf,
@@ -606,6 +441,7 @@ class WindVisionTracker:
             angle_conf=angle_conf,
             is_black_screen=False,
             signature=sig,
+            ocr_error=ocr_err,
         )
         self.last_reading = reading
 

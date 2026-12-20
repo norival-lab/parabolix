@@ -15,7 +15,7 @@ Totalmente externa e manual: não lê memória, não injeta código e não simul
 - **Auto-Leitura do Vento (100% em RAM, zero prints no disco):**
   - **`👁`** liga/desliga a leitura automática contínua (~0,45s, com filtro de estabilidade e respeito a ajustes manuais). Clique direito em `👁` abre a prévia e configuração.
   - **`⚡`** (ou atalho global **`F7`**) força 1 leitura instantânea naquele momento.
-  - **`🎯 Selecionar área`** demarca o círculo do vento 1 vez; **`✓ Aprender`** salva os dígitos `0–9` em `data/wind_templates.json` (~3–10 KB, preservado em atualizações).
+  - **`🎯 Selecionar área`** demarca o círculo do vento 1 vez e o **OCR automático (ONNX, 0–26)** lê o número e a seta sem precisar treinar dígitos manualmente.
 - **Auto-opacidade**: discreta fora do mouse, acende ao passar por cima.
 
 ## Atalhos & Ergonomia
