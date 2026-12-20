@@ -74,6 +74,7 @@ def _make_wind_circle(
     arrow_deg: int,
     size: int = 64,
     include_arrow: bool = True,
+    zero_pad: bool = False,
 ) -> QImage:
     """Render a synthetic GunBound WC-like wind circle for deterministic vision testing."""
     img = QImage(size, size, QImage.Format.Format_RGB32)
@@ -107,7 +108,7 @@ def _make_wind_circle(
         p.restore()
 
     # Centered neutral bright 7-segment digits (independent of offscreen system fonts)
-    text = str(strength)
+    text = f"{strength:02d}" if zero_pad else str(strength)
     dw, dh, gap = size * 0.16, size * 0.30, size * 0.05
     total_w = len(text) * dw + (len(text) - 1) * gap
     start_x = cx - total_w / 2.0
@@ -219,3 +220,19 @@ def test_vision_popover_and_roi_selector_smoke(tmp_path) -> None:
     sel = RoiSelectorOverlay()
     sel.show()
     sel.close()
+
+
+def test_zero_padded_two_digit_winds(tmp_path) -> None:
+    _get_app()
+    store = WindTemplateStore(path=tmp_path / "wind_templates.json")
+
+    for v in (0, 5, 9):
+        img = _make_wind_circle(v, 0, include_arrow=False, zero_pad=True)
+        assert learn_wind_number(img, v, store) is True
+
+    assert {"0", "5", "9"}.issubset(store.learned_digits())
+
+    for v in (0, 5, 9):
+        val, conf = recognize_wind_number(_make_wind_circle(v, 0, include_arrow=False, zero_pad=True), store, min_conf=0.65)
+        assert val == v, f"Expected {v:02d}, got {val} (conf={conf})"
+        assert conf >= 0.85

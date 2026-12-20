@@ -100,7 +100,7 @@ def detect_wind_direction(img: QImage, invert_180: bool = False) -> tuple[Option
         for x in range(NORM_SIZE):
             dx = x - cx
             dist = math.hypot(dx, dy)
-            if 4.0 <= dist <= 26.5:
+            if 8.0 <= dist <= 25.5:
                 c = norm.pixelColor(x, y)
                 r, g, b = c.red(), c.green(), c.blue()
                 lum = 0.299 * r + 0.587 * g + 0.114 * b
@@ -267,22 +267,27 @@ def _resample_patch(grid: list[list[float]], x0: int, y0: int, x1: int, y1: int)
 
 
 def _build_digit_grid(img: QImage) -> list[list[float]]:
-    """Crop central digit area of normalized 64x64 wind circle and stretch contrast."""
+    """Crop circularly-masked center of normalized 64x64 wind circle and stretch contrast."""
     norm = _normalize_image(img)
-    x_start, x_end = 11, 53
-    y_start, y_end = 16, 48
-    raw: list[list[float]] = []
+    cx = (NORM_SIZE - 1) / 2.0
+    cy = (NORM_SIZE - 1) / 2.0
+    x_start, x_end = 10, 54
+    y_start, y_end = 18, 46
+    raw: list[list[Optional[float]]] = []
     vals: list[float] = []
 
     for y in range(y_start, y_end):
-        row: list[float] = []
+        row: list[Optional[float]] = []
         for x in range(x_start, x_end):
+            if math.hypot(x - cx, y - cy) > 22.0:
+                row.append(None)
+                continue
             c = norm.pixelColor(x, y)
             r, g, b = c.red(), c.green(), c.blue()
             lum = 0.299 * r + 0.587 * g + 0.114 * b
             # Gently dampen saturated warm-gold arrow glow so neutral/metallic digits stand out
             warm = max(0.0, float(r - b))
-            val = lum - warm * 0.45
+            val = lum - warm * 0.35
             row.append(val)
             vals.append(val)
         raw.append(row)
@@ -290,10 +295,13 @@ def _build_digit_grid(img: QImage) -> list[list[float]]:
     if not vals:
         return [[0.0]]
     vals_sorted = sorted(vals)
-    lo = vals_sorted[int(len(vals_sorted) * 0.15)]
-    hi = vals_sorted[int(len(vals_sorted) * 0.96)]
+    lo = vals_sorted[int(len(vals_sorted) * 0.20)]
+    hi = vals_sorted[int(len(vals_sorted) * 0.97)]
     span = max(20.0, hi - lo)
-    return [[max(0.0, min(1.0, (v - lo) / span)) for v in row] for row in raw]
+    return [
+        [0.0 if v is None else max(0.0, min(1.0, (v - lo) / span)) for v in row]
+        for row in raw
+    ]
 
 
 def _tight_bbox(grid: list[list[float]], x0: int, x1: int, thresh: float = 0.42) -> Optional[tuple[int, int, int, int]]:
@@ -476,7 +484,7 @@ def recognize_wind_number(
         if w >= 14:
             patches_2 = extract_digit_patches(img, expected_count=2)
             if len(patches_2) == 2:
-                tens, st = _match_patch(patches_2[0], store, allowed={"1", "2"})
+                tens, st = _match_patch(patches_2[0], store, allowed={"0", "1", "2"})
                 if tens is not None:
                     allowed_ones = {"0", "1", "2", "3", "4", "5", "6"} if tens == "2" else set("0123456789")
                     ones, so = _match_patch(patches_2[1], store, allowed=allowed_ones)
@@ -495,10 +503,28 @@ def recognize_wind_number(
 
 
 def learn_wind_number(img: QImage, true_value: int, store: WindTemplateStore) -> bool:
-    """Learn digit templates for true_value (0-26) from the current RAM wind capture."""
+    """Learn digit templates for true_value (0-26) from the current RAM wind capture.
+
+    Automatically detects zero-padded 2-digit HUDs ('00'-'09') when true_value < 10.
+    """
     if true_value < 0 or true_value > 26 or is_image_blank_or_black(img):
         return False
-    text = str(int(true_value))
+
+    if true_value < 10:
+        grid = _build_digit_grid(img)
+        bbox = _tight_bbox(grid, 0, len(grid[0]) - 1, thresh=0.45)
+        use_zero_pad = False
+        if bbox is not None:
+            col_l, row_t, col_r, row_b = bbox
+            w = col_r - col_l + 1
+            h = row_b - row_t + 1
+            _, valley_ratio = _find_split_column(grid, col_l, col_r)
+            if w >= 17 and (valley_ratio < 0.55 or (w / max(1, h)) > 0.78):
+                use_zero_pad = True
+        text = f"{int(true_value):02d}" if use_zero_pad else str(int(true_value))
+    else:
+        text = str(int(true_value))
+
     patches = extract_digit_patches(img, expected_count=len(text))
     if len(patches) != len(text):
         return False
