@@ -31,6 +31,7 @@ def main() -> int:
 
     hotkeys.toggle_visibility.connect(window.toggle_visibility)
     hotkeys.toggle_click_through.connect(window.toggle_click_through)
+    hotkeys.read_wind_now.connect(window.read_wind_now)
     app.aboutToQuit.connect(hotkeys.unregister_all)
 
     window.show()

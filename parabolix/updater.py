@@ -255,6 +255,10 @@ def prepare_and_launch_windows_swap(
     if cur_update_cfg.exists() and not (staged_data / "update_config.json").exists():
         shutil.copy2(cur_update_cfg, staged_data / "update_config.json")
 
+    cur_templates = cur_data / "wind_templates.json"
+    if cur_templates.exists():
+        shutil.copy2(cur_templates, staged_data / "wind_templates.json")
+
     merge_mobiles_for_update(cur_data / "mobiles.json", staged_data / "mobiles.json")
 
     update_root = Path(work_dir) if work_dir is not None else (Path(tempfile.gettempdir()) / "parabolix_update")

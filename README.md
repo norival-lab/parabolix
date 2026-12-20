@@ -12,10 +12,15 @@ Totalmente externa e manual: não lê memória, não injeta código e não simul
   - `∠` **Ângulos**: faixa `20°–80°`, `±1°` clicável, sensibilidade e destaque **`Mais seguro`**.
   - `⊞` **Matriz**: tabela `Ângulos × Distâncias (1–16)` clicável (opção de incluir `30°`).
   - `⚙` **Calibração**: perfis por servidor, ajuste fino de gravidade/vento, assistente de sugestão rápida e opacidade.
+- **Auto-Leitura do Vento (100% em RAM, zero prints no disco):**
+  - **`👁`** liga/desliga a leitura automática contínua (~0,45s, com filtro de estabilidade e respeito a ajustes manuais). Clique direito em `👁` abre a prévia e configuração.
+  - **`⚡`** (ou atalho global **`F7`**) força 1 leitura instantânea naquele momento.
+  - **`🎯 Selecionar área`** demarca o círculo do vento 1 vez; **`✓ Aprender`** salva os dígitos `0–9` em `data/wind_templates.json` (~3–10 KB, preservado em atualizações).
 - **Auto-opacidade**: discreta fora do mouse, acende ao passar por cima.
 
 ## Atalhos & Ergonomia
 
+- **`F7`**: lê o vento da área marcada imediatamente.
 - **`F8`**: mostra / oculta a barra globalmente.
 - **`F9`**: trava / destrava modo *click-through* (cliques atravessam a barra para o jogo).
 - **Rodinha do mouse** sobre Distância (`±0.5p`), Ângulo (`±1°`) e Vento (`±1`). Segure **`Shift`** para passos rápidos (`±1.0p`, `±5°`, `±5`).

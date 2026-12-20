@@ -61,6 +61,9 @@ DEFAULT_SETTINGS: dict = {
     "check_updates_on_start": True,
     "bar_width": None,
     "bar_scale": 1.0,
+    "wind_roi": None,
+    "wind_auto_read": False,
+    "wind_invert_180": False,
 }
 
 

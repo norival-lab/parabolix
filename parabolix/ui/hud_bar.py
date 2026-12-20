@@ -38,8 +38,9 @@ from parabolix.physics import (
 )
 from parabolix.storage import CLASS_ORDER, MobilesStore, SettingsStore, get_base_dir
 from parabolix.ui.compass import WindCompassWidget
-from parabolix.ui.popovers import AnglesPopover, CalibrationPopover, MatrixPopover
+from parabolix.ui.popovers import AnglesPopover, CalibrationPopover, MatrixPopover, VisionPopover
 from parabolix.ui.power_meter import PowerMeterWidget
+from parabolix.ui.roi_selector import RoiSelectorOverlay
 from parabolix.ui.styles import build_hud_stylesheet
 from parabolix.updater import (
     ReleaseInfo,
@@ -48,6 +49,12 @@ from parabolix.updater import (
     is_valid_repo_slug,
 )
 from parabolix.win_overlay import set_click_through
+from parabolix.wind_vision import (
+    WindTemplateStore,
+    WindVisionTracker,
+    capture_roi_image,
+    learn_wind_number,
+)
 
 
 def _clamp(v: float, lo: float, hi: float) -> float:
@@ -170,6 +177,17 @@ class HudBarWindow(QWidget):
         self.bar_scale: float = float(_clamp(float(self.settings_store.get("bar_scale", 1.0)), 0.75, 1.45))
         raw_w = self.settings_store.get("bar_width")
         self.bar_width: Optional[int] = int(raw_w) if raw_w is not None else None
+        raw_roi = self.settings_store.get("wind_roi")
+        self.wind_roi: Optional[tuple[int, int, int, int]] = (
+            (int(raw_roi[0]), int(raw_roi[1]), int(raw_roi[2]), int(raw_roi[3]))
+            if isinstance(raw_roi, (list, tuple)) and len(raw_roi) == 4
+            else None
+        )
+        self.wind_auto_read: bool = bool(self.settings_store.get("wind_auto_read", False))
+        self.wind_invert_180: bool = bool(self.settings_store.get("wind_invert_180", False))
+        self.wind_templates = WindTemplateStore()
+        self.wind_tracker = WindVisionTracker()
+        self._roi_selector: Optional[RoiSelectorOverlay] = None
         self._resizing_edge: str = ""
         self._resize_origin_global: Optional[QPoint] = None
         self._resize_origin_geom: Optional[QRect] = None
@@ -219,11 +237,21 @@ class HudBarWindow(QWidget):
         self._calib_pop.check_update_requested.connect(lambda: self.check_for_updates(interactive=True))
         self._calib_pop.install_update_requested.connect(self.install_available_update)
         self._calib_pop.auto_check_toggled.connect(self._on_auto_check_toggled)
+        self._calib_pop.open_vision_requested.connect(lambda: self.toggle_popover("vision"))
+
+        self._vision_pop = VisionPopover()
+        self._vision_pop.select_roi_requested.connect(self.start_roi_selection)
+        self._vision_pop.read_now_requested.connect(self.read_wind_now)
+        self._vision_pop.learn_current_requested.connect(self.learn_current_wind_number)
+        self._vision_pop.auto_toggled.connect(self.set_wind_auto_read)
+        self._vision_pop.invert_180_toggled.connect(self._on_wind_invert_180_toggled)
+        self._vision_pop.clear_templates_requested.connect(self._on_clear_wind_templates)
 
         self._popovers: dict[str, QWidget] = {
             "angles": self._angles_pop,
             "matrix": self._matrix_pop,
             "calibration": self._calib_pop,
+            "vision": self._vision_pop,
         }
 
         self._build_ui()
@@ -241,6 +269,13 @@ class HudBarWindow(QWidget):
         self._save_timer.setSingleShot(True)
         self._save_timer.setInterval(400)
         self._save_timer.timeout.connect(self._save_settings)
+
+        self._vision_timer = QTimer(self)
+        self._vision_timer.setInterval(450)
+        self._vision_timer.timeout.connect(self._poll_wind_vision)
+        if os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen" and self.wind_auto_read and self.wind_roi:
+            self._vision_timer.start()
+        self._sync_vision_button_state()
 
         # Silent startup update check (skip in offscreen tests / when tray disabled)
         if (
@@ -383,6 +418,10 @@ class HudBarWindow(QWidget):
         row.addWidget(self._out_wrap, 1)
 
         # Action buttons
+        self._btn_vision = self._make_action_btn("👁", "Auto-leitura do vento (clique esq: ligar/desligar · clique dir: configurar)", self._on_vision_btn_clicked)
+        self._btn_vision.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self._btn_vision.customContextMenuRequested.connect(lambda _p: self.toggle_popover("vision"))
+        self._btn_snap = self._make_action_btn("⚡", "Ler vento agora (atalho F7)", self.read_wind_now)
         self._btn_angles = self._make_action_btn("∠", "Tabela de ângulos (20°–80° + Mais seguro)", lambda: self.toggle_popover("angles"))
         self._btn_matrix = self._make_action_btn("⊞", "Matriz Vento × Distância (1–16)", lambda: self.toggle_popover("matrix"))
         self._btn_update = self._make_action_btn("↻", "Verificar / instalar atualizações do GitHub", self._on_update_bar_clicked)
@@ -396,7 +435,7 @@ class HudBarWindow(QWidget):
         self._btn_close.clicked.connect(self.quit_app)
         self._action_buttons.append(self._btn_close)
 
-        for b in (self._btn_angles, self._btn_matrix, self._btn_update, self._btn_calib, self._btn_collapse, self._btn_close):
+        for b in (self._btn_vision, self._btn_snap, self._btn_angles, self._btn_matrix, self._btn_update, self._btn_calib, self._btn_collapse, self._btn_close):
             row.addWidget(b)
 
         # ---- Collapsed Pill Widget ----
@@ -487,6 +526,10 @@ class HudBarWindow(QWidget):
         self._tray = QSystemTrayIcon(_create_tray_icon(), self)
         self._tray.setToolTip("Parabolix — Calculadora Flutuante")
         menu = QMenu()
+        act_read = QAction("Ler vento agora (F7)", self)
+        act_read.triggered.connect(self.read_wind_now)
+        act_vision = QAction("Visão do Vento", self)
+        act_vision.triggered.connect(lambda: self.toggle_popover("vision"))
         act_vis = QAction("Mostrar / Ocultar (F8)", self)
         act_vis.triggered.connect(self.toggle_visibility)
         act_lock = QAction("Travar / Destravar Click-Through (F9)", self)
@@ -499,6 +542,8 @@ class HudBarWindow(QWidget):
         act_upd.triggered.connect(self._on_update_bar_clicked)
         act_quit = QAction("Sair", self)
         act_quit.triggered.connect(self.quit_app)
+        menu.addAction(act_read)
+        menu.addAction(act_vision)
         menu.addAction(act_vis)
         menu.addAction(act_lock)
         menu.addAction(act_center)
@@ -605,6 +650,17 @@ class HudBarWindow(QWidget):
                 bar_scale=self.bar_scale,
             )
             self.reposition_active_popover()
+        elif self._active_popover_name == "vision":
+            self._vision_pop.refresh(
+                self.wind_roi,
+                self.wind_auto_read,
+                self.wind_invert_180,
+                self.wind_templates.learned_digits(),
+                self.wind_tracker.last_image,
+                self.wind_tracker.last_reading,
+                self.wind_strength,
+            )
+            self.reposition_active_popover()
 
     def _schedule_save(self) -> None:
         self._save_timer.start()
@@ -624,6 +680,9 @@ class HudBarWindow(QWidget):
         self.settings_store.set("check_updates_on_start", self.check_updates_on_start)
         self.settings_store.set("bar_width", self.bar_width)
         self.settings_store.set("bar_scale", round(self.bar_scale, 3))
+        self.settings_store.set("wind_roi", list(self.wind_roi) if self.wind_roi else None)
+        self.settings_store.set("wind_auto_read", self.wind_auto_read)
+        self.settings_store.set("wind_invert_180", self.wind_invert_180)
         self.settings_store.save()
 
     def persist_position(self) -> None:
@@ -738,6 +797,141 @@ class HudBarWindow(QWidget):
         self.auto_opacity = enabled
         self._update_window_opacity()
         self._schedule_save()
+
+    # ---- Wind Vision (In-Memory RAM Capture) ----
+    def _sync_vision_button_state(self) -> None:
+        active = (self._active_popover_name == "vision") or (self.wind_auto_read and self.wind_roi is not None)
+        self._btn_vision.setProperty("active", "true" if active else "false")
+        self._btn_vision.style().unpolish(self._btn_vision)
+        self._btn_vision.style().polish(self._btn_vision)
+
+    def _on_vision_btn_clicked(self) -> None:
+        if self.wind_roi is None:
+            self.toggle_popover("vision")
+            return
+        self.set_wind_auto_read(not self.wind_auto_read)
+
+    def set_wind_auto_read(self, enabled: bool) -> None:
+        self.wind_auto_read = bool(enabled)
+        if self.wind_auto_read and self.wind_roi and os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen":
+            self._vision_timer.start()
+        else:
+            self._vision_timer.stop()
+        self._sync_vision_button_state()
+        if self._active_popover_name == "vision":
+            self.recalculate()
+        self._schedule_save()
+
+    def _on_wind_invert_180_toggled(self, enabled: bool) -> None:
+        self.wind_invert_180 = bool(enabled)
+        self.wind_tracker.last_applied_signature = ""
+        if self.wind_tracker.last_image is not None:
+            self.wind_tracker.analyze_image(
+                self.wind_tracker.last_image, self.wind_templates, invert_180=self.wind_invert_180, instant=True
+            )
+        if self._active_popover_name == "vision":
+            self.recalculate()
+        self._schedule_save()
+
+    def _on_clear_wind_templates(self) -> None:
+        self.wind_templates.clear()
+        if self._active_popover_name == "vision":
+            self.recalculate()
+
+    def start_roi_selection(self) -> None:
+        self.close_popovers()
+        self._vision_timer.stop()
+        self._roi_selector = RoiSelectorOverlay()
+        self._roi_selector.roi_selected.connect(self._on_roi_selected)
+        self._roi_selector.cancelled.connect(self._on_roi_cancelled)
+        self._roi_selector.show()
+        self._roi_selector.raise_()
+        self._roi_selector.activateWindow()
+
+    @Slot(int, int, int, int)
+    def _on_roi_selected(self, x: int, y: int, w: int, h: int) -> None:
+        self.wind_roi = (x, y, w, h)
+        self.wind_tracker.reset()
+        self._roi_selector = None
+        self._schedule_save()
+        if self.wind_auto_read and os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen":
+            self._vision_timer.start()
+        self.read_wind_now()
+        if self._active_popover_name != "vision":
+            self.toggle_popover("vision")
+
+    @Slot()
+    def _on_roi_cancelled(self) -> None:
+        self._roi_selector = None
+        if self.wind_auto_read and self.wind_roi and os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen":
+            self._vision_timer.start()
+
+    def _apply_vision_reading(self, reading) -> None:
+        changed = False
+        if reading.angle_deg is not None and reading.angle_conf >= 0.25:
+            new_deg = int(reading.angle_deg) % 360
+            if new_deg != self.wind_deg:
+                self.wind_deg = new_deg
+                changed = True
+        if reading.strength is not None:
+            new_str = int(_clamp(reading.strength, MIN_WIND, MAX_WIND))
+            if new_str != self.wind_strength:
+                self.wind_strength = new_str
+                changed = True
+        if changed:
+            self.recalculate()
+            self._schedule_save()
+
+    @Slot()
+    def read_wind_now(self) -> None:
+        if self.wind_roi is None:
+            if self._active_popover_name != "vision":
+                self.toggle_popover("vision")
+            return
+        img = capture_roi_image(self.wind_roi)
+        if img is None:
+            return
+        reading, should_apply = self.wind_tracker.analyze_image(
+            img, self.wind_templates, invert_180=self.wind_invert_180, instant=True
+        )
+        if should_apply:
+            self._apply_vision_reading(reading)
+        if self._active_popover_name == "vision":
+            self.recalculate()
+
+    @Slot()
+    def _poll_wind_vision(self) -> None:
+        if not self.wind_auto_read or self.wind_roi is None:
+            return
+        img = capture_roi_image(self.wind_roi)
+        if img is None:
+            return
+        reading, should_apply = self.wind_tracker.analyze_image(
+            img, self.wind_templates, invert_180=self.wind_invert_180, instant=False
+        )
+        if should_apply:
+            self._apply_vision_reading(reading)
+        elif self._active_popover_name == "vision":
+            self._vision_pop.refresh(
+                self.wind_roi,
+                self.wind_auto_read,
+                self.wind_invert_180,
+                self.wind_templates.learned_digits(),
+                self.wind_tracker.last_image,
+                self.wind_tracker.last_reading,
+                self.wind_strength,
+            )
+
+    def learn_current_wind_number(self) -> None:
+        img = self.wind_tracker.last_image
+        if img is None:
+            return
+        if learn_wind_number(img, self.wind_strength, self.wind_templates):
+            self.wind_tracker.analyze_image(
+                img, self.wind_templates, invert_180=self.wind_invert_180, instant=True
+            )
+        if self._active_popover_name == "vision":
+            self.recalculate()
 
     # ---- GitHub Auto-Update ----
     def _set_update_badge(self, available: bool, tag: Optional[str] = None) -> None:
@@ -919,6 +1113,7 @@ class HudBarWindow(QWidget):
             btn.setProperty("active", "true" if self._active_popover_name == key else "false")
             btn.style().unpolish(btn)
             btn.style().polish(btn)
+        self._sync_vision_button_state()
 
     def reposition_active_popover(self) -> None:
         if not self._active_popover_name:
@@ -1204,6 +1399,7 @@ class HudBarWindow(QWidget):
             painter.drawLine(r - 2, b, r, b - 2)
 
     def quit_app(self) -> None:
+        self._vision_timer.stop()
         self.close_popovers()
         self._save_settings()
         self.persist_position()

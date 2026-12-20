@@ -29,10 +29,13 @@ Write-Host "Gerando dist\Parabolix\Parabolix.exe..."
 
 if ($LASTEXITCODE -ne 0) { throw "Falha no PyInstaller." }
 
-# Guarantee data\mobiles.json sits directly next to Parabolix.exe (PyInstaller 6 uses _internal\)
+# Guarantee data files sit directly next to Parabolix.exe (PyInstaller 6 uses _internal\)
 $distData = "dist\Parabolix\data"
 if (-not (Test-Path $distData)) { New-Item -ItemType Directory -Path $distData | Out-Null }
 Copy-Item -Path "data\mobiles.json" -Destination "$distData\mobiles.json" -Force
+if (Test-Path "data\wind_templates.json") {
+    Copy-Item -Path "data\wind_templates.json" -Destination "$distData\wind_templates.json" -Force
+}
 
 if ($GithubRepo.Trim() -ne "") {
     $cfg = @{ github_repo = $GithubRepo.Trim() } | ConvertTo-Json

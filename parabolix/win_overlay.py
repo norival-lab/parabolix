@@ -21,10 +21,12 @@ SWP_FRAMECHANGED = 0x0020
 
 WM_HOTKEY = 0x0312
 MOD_NOREPEAT = 0x4000
+VK_F7 = 0x76
 VK_F8 = 0x77
 VK_F9 = 0x78
 HOTKEY_TOGGLE_VISIBILITY = 1
 HOTKEY_TOGGLE_CLICK_THROUGH = 2
+HOTKEY_READ_WIND_NOW = 3
 
 
 def _is_win32_active() -> bool:
@@ -111,16 +113,17 @@ class _NativeHotkeyFilter(QAbstractNativeEventFilter):
 
 
 class WinHotkeyManager(QObject):
-    """Registers global F8/F9 hotkeys via Win32 RegisterHotKey (no keyboard hook)."""
+    """Registers global F7/F8/F9 hotkeys via Win32 RegisterHotKey (no keyboard hook)."""
 
     toggle_visibility = Signal()
     toggle_click_through = Signal()
+    read_wind_now = Signal()
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._registered_ids: list[int] = []
         self._filter: _NativeHotkeyFilter | None = None
-        self.status: dict[str, bool] = {"F8": False, "F9": False}
+        self.status: dict[str, bool] = {"F7": False, "F8": False, "F9": False}
 
     def register_defaults(self) -> dict[str, bool]:
         if not _is_win32_active():
@@ -144,8 +147,14 @@ class WinHotkeyManager(QObject):
                 self.status["F9"] = True
             else:
                 self.status["F9"] = False
+
+            if user32.RegisterHotKey(None, HOTKEY_READ_WIND_NOW, MOD_NOREPEAT, VK_F7):
+                self._registered_ids.append(HOTKEY_READ_WIND_NOW)
+                self.status["F7"] = True
+            else:
+                self.status["F7"] = False
         except Exception:
-            self.status = {"F8": False, "F9": False}
+            self.status = {"F7": False, "F8": False, "F9": False}
         return dict(self.status)
 
     def _dispatch(self, hotkey_id: int) -> None:
@@ -153,6 +162,8 @@ class WinHotkeyManager(QObject):
             self.toggle_visibility.emit()
         elif hotkey_id == HOTKEY_TOGGLE_CLICK_THROUGH:
             self.toggle_click_through.emit()
+        elif hotkey_id == HOTKEY_READ_WIND_NOW:
+            self.read_wind_now.emit()
 
     def unregister_all(self) -> None:
         if _is_win32_active():
@@ -168,4 +179,4 @@ class WinHotkeyManager(QObject):
             if app is not None:
                 app.removeNativeEventFilter(self._filter)
             self._filter = None
-        self.status = {"F8": False, "F9": False}
+        self.status = {"F7": False, "F8": False, "F9": False}

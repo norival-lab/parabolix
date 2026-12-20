@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import math
 from typing import Optional
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QColor, QPainter, QPen
+from PySide6.QtCore import QPointF, Qt, Signal
+from PySide6.QtGui import QColor, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -38,6 +39,7 @@ from parabolix.physics import (
     wind_direction_label,
 )
 from parabolix.ui.styles import POPOVER_STYLESHEET
+from parabolix.wind_vision import WindReading
 
 
 class GlassPopover(QWidget):
@@ -330,6 +332,7 @@ class CalibrationPopover(GlassPopover):
     recenter_requested = Signal()
     scale_changed = Signal(float)
     reset_size_requested = Signal()
+    open_vision_requested = Signal()
     github_repo_changed = Signal(str)
     check_update_requested = Signal()
     install_update_requested = Signal()
@@ -457,7 +460,7 @@ class CalibrationPopover(GlassPopover):
         root.addLayout(scale_row)
 
         foot_row = QHBoxLayout()
-        hint = QLabel("F8: ocultar · F9: travar")
+        hint = QLabel("F7: vento · F8: ocultar · F9: travar")
         hint.setStyleSheet("color: #94a3b8; font-family: Consolas, monospace; font-size: 11px;")
         btn_reset_size = QPushButton("Tamanho padrão")
         btn_reset_size.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -470,6 +473,11 @@ class CalibrationPopover(GlassPopover):
         foot_row.addWidget(btn_reset_size)
         foot_row.addWidget(btn_center)
         root.addLayout(foot_row)
+
+        btn_vision_open = QPushButton("👁 Configurar Visão do Vento")
+        btn_vision_open.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_vision_open.clicked.connect(self.open_vision_requested.emit)
+        root.addWidget(btn_vision_open)
 
         # GitHub auto-updater section
         upd_hdr = QHBoxLayout()
@@ -687,3 +695,190 @@ class CalibrationPopover(GlassPopover):
     def _on_scale_slide(self, value: int) -> None:
         self._scale_val.setText(f"{value}%")
         self.scale_changed.emit(value / 100.0)
+
+
+class VisionPopover(GlassPopover):
+    """Live wind-vision preview, ROI selection, instant read, and 0-9 digit learning."""
+
+    select_roi_requested = Signal()
+    read_now_requested = Signal()
+    learn_current_requested = Signal()
+    auto_toggled = Signal(bool)
+    invert_180_toggled = Signal(bool)
+    clear_templates_requested = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setFixedWidth(332)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(12, 10, 12, 10)
+        root.setSpacing(8)
+
+        hdr = QHBoxLayout()
+        title = QLabel("Visão do Vento (100% em RAM)")
+        title.setObjectName("headerTitle")
+        self._roi_lbl = QLabel("sem área")
+        self._roi_lbl.setObjectName("headerMeta")
+        hdr.addWidget(title)
+        hdr.addStretch(1)
+        hdr.addWidget(self._roi_lbl)
+        root.addLayout(hdr)
+
+        # Preview + live status row
+        prev_row = QHBoxLayout()
+        prev_row.setSpacing(10)
+        self._preview = QLabel("Sem\ncaptura")
+        self._preview.setFixedSize(96, 96)
+        self._preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._preview.setStyleSheet(
+            "background-color: rgba(7,12,20,235); border: 1px solid rgba(148,186,232,95); "
+            "border-radius: 8px; color: #64748b; font-size: 11px;"
+        )
+        prev_row.addWidget(self._preview)
+
+        info_col = QVBoxLayout()
+        info_col.setSpacing(4)
+        self._status_lbl = QLabel("Marque o círculo do vento para iniciar.")
+        self._status_lbl.setStyleSheet("color: #e2e8f0; font-size: 12px; font-weight: 600;")
+        self._status_lbl.setWordWrap(True)
+        self._detail_lbl = QLabel("Nenhum print é salvo no disco.")
+        self._detail_lbl.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        self._detail_lbl.setWordWrap(True)
+        info_col.addWidget(self._status_lbl)
+        info_col.addWidget(self._detail_lbl)
+        info_col.addStretch(1)
+        prev_row.addLayout(info_col, 1)
+        root.addLayout(prev_row)
+
+        # Action buttons
+        btn_row1 = QHBoxLayout()
+        btn_select = QPushButton("🎯 Selecionar área")
+        btn_select.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_select.clicked.connect(self.select_roi_requested.emit)
+        btn_snap = QPushButton("⚡ Ler agora (F7)")
+        btn_snap.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_snap.clicked.connect(self.read_now_requested.emit)
+        btn_row1.addWidget(btn_select)
+        btn_row1.addWidget(btn_snap)
+        root.addLayout(btn_row1)
+
+        self._btn_learn = QPushButton("✓ Aprender valor atual da barra")
+        self._btn_learn.setProperty("safest", "true")
+        self._btn_learn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_learn.setEnabled(False)
+        self._btn_learn.clicked.connect(self.learn_current_requested.emit)
+        root.addWidget(self._btn_learn)
+
+        # Digit bank badges 0-9
+        bank_title = QLabel("Dígitos aprendidos (0–9):")
+        bank_title.setStyleSheet("color: #7dd3fc; font-size: 11px; font-weight: 700;")
+        root.addWidget(bank_title)
+
+        digits_row = QHBoxLayout()
+        digits_row.setSpacing(3)
+        self._digit_badges: dict[str, QLabel] = {}
+        for d in "0123456789":
+            badge = QLabel(d)
+            badge.setFixedSize(26, 22)
+            badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            digits_row.addWidget(badge)
+            self._digit_badges[d] = badge
+        root.addLayout(digits_row)
+
+        # Toggles & clear
+        self._chk_auto = QCheckBox("Leitura automática contínua (~0,45s)")
+        self._chk_auto.toggled.connect(self.auto_toggled.emit)
+        root.addWidget(self._chk_auto)
+
+        bot_row = QHBoxLayout()
+        self._chk_inv = QCheckBox("Inverter seta 180°")
+        self._chk_inv.toggled.connect(self.invert_180_toggled.emit)
+        btn_clear = QPushButton("Limpar banco")
+        btn_clear.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_clear.clicked.connect(self.clear_templates_requested.emit)
+        bot_row.addWidget(self._chk_inv)
+        bot_row.addStretch(1)
+        bot_row.addWidget(btn_clear)
+        root.addLayout(bot_row)
+
+        self.adjustSize()
+
+    def refresh(
+        self,
+        roi: Optional[tuple[int, int, int, int]],
+        auto_enabled: bool,
+        invert_180: bool,
+        learned_digits: set[str],
+        last_image: Optional[QImage],
+        last_reading: Optional[WindReading],
+        current_bar_wind: int,
+    ) -> None:
+        self._roi_lbl.setText(f"{roi[2]}×{roi[3]} px" if roi else "sem área")
+
+        self._chk_auto.blockSignals(True)
+        self._chk_auto.setChecked(auto_enabled)
+        self._chk_auto.blockSignals(False)
+
+        self._chk_inv.blockSignals(True)
+        self._chk_inv.setChecked(invert_180)
+        self._chk_inv.blockSignals(False)
+
+        for d, badge in self._digit_badges.items():
+            if d in learned_digits:
+                badge.setStyleSheet(
+                    "background-color: rgba(16,185,129,95); border: 1px solid rgba(52,211,153,210); "
+                    "border-radius: 4px; color: #d1fae5; font-family: Consolas, monospace; font-weight: 700;"
+                )
+            else:
+                badge.setStyleSheet(
+                    "background-color: rgba(255,255,255,12); border: 1px solid rgba(255,255,255,28); "
+                    "border-radius: 4px; color: #64748b; font-family: Consolas, monospace;"
+                )
+
+        has_img = last_image is not None and not last_image.isNull()
+        self._btn_learn.setEnabled(has_img and (last_reading is None or not last_reading.is_black_screen))
+        self._btn_learn.setText(f"✓ Aprender valor da barra ({current_bar_wind})")
+
+        if has_img and last_image is not None:
+            pix = QPixmap.fromImage(last_image).scaled(
+                94, 94, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
+            )
+            if last_reading is not None and last_reading.angle_deg is not None and not last_reading.is_black_screen:
+                p = QPainter(pix)
+                p.setRenderHint(QPainter.RenderHint.Antialiasing)
+                cx, cy = pix.width() / 2.0, pix.height() / 2.0
+                rad = math.radians(last_reading.angle_deg)
+                r = min(cx, cy) - 6.0
+                p.setPen(QPen(QColor("#34d399"), 2.2))
+                p.drawLine(QPointF(cx, cy), QPointF(cx + math.cos(rad) * r, cy - math.sin(rad) * r))
+                p.setBrush(QColor("#34d399"))
+                p.setPen(Qt.PenStyle.NoPen)
+                p.drawEllipse(QPointF(cx + math.cos(rad) * r, cy - math.sin(rad) * r), 3.0, 3.0)
+                p.end()
+            self._preview.setPixmap(pix)
+        else:
+            self._preview.clear()
+            self._preview.setText("Sem\ncaptura")
+
+        if last_reading is None:
+            if roi:
+                self._status_lbl.setText("Área pronta. Clique ⚡ ou ligue o modo automático.")
+                self._detail_lbl.setText("Depois ajuste o vento correto na barra e clique ✓.")
+            else:
+                self._status_lbl.setText("Marque o círculo do vento para iniciar.")
+                self._detail_lbl.setText("Nenhum print é salvo no disco.")
+        elif last_reading.is_black_screen:
+            self._status_lbl.setText("⚠ Tela preta / bloqueada na captura")
+            self._detail_lbl.setText("Verifique se o jogo está em modo janela/borderless.")
+        else:
+            ang_txt = f"{last_reading.angle_deg}° ({int(last_reading.angle_conf * 100)}%)" if last_reading.angle_deg is not None else "seta ?"
+            if last_reading.strength is not None:
+                str_txt = f"Vento {last_reading.strength} ({int(last_reading.strength_conf * 100)}%)"
+                self._detail_lbl.setText(f"Direção: {ang_txt} · {len(learned_digits)}/10 dígitos")
+            else:
+                str_txt = "Número ainda não reconhecido"
+                self._detail_lbl.setText(f"Direção: {ang_txt} · Ajuste na barra e clique ✓")
+            self._status_lbl.setText(str_txt)
+
+        self.adjustSize()
